@@ -7,9 +7,11 @@ the conveniences of the AUTOMATIC1111 (A1111) WebUI:
 - **A1111 prompt syntax**: `(word:1.3)`, `[word]`, `((word))`, `BREAK`, and `<lora:...>` tags are converted
   automatically to [Compel](https://github.com/damian0815/compel) syntax. Long prompts are not truncated.
 - **A1111 sampler names**: `"Euler a"`, `"DPM++ 2M Karras"`, `"DPM++ 2M SDE Karras"`, `"UniPC"`, and others.
-- **Flexible model loading**: Hugging Face Hub IDs, local diffusers folders, or single `.safetensors` / `.ckpt`
+- **Flexible model loading**: Hugging Face Hub IDs (including `fp16`-only and single-file Hub repos, or
+  `org/repo/file.safetensors` subpaths), local diffusers folders, direct URLs, or single `.safetensors` / `.ckpt`
   checkpoints (e.g. from Civitai).
-- **Add-ons**: custom VAE, LoRA weights, textual inversion embeddings, custom text encoder/tokenizer.
+- **Add-ons**: custom VAE, single or multiple LoRA weights (with adjustable `lora_scale`), single or multiple
+  textual inversion embeddings (including multi-vector and dual-encoder SDXL embeddings), custom text encoder/tokenizer.
 - **CLIP skip** for SD 1.x models, and **reproducible seeds**.
 
 ## Installation
@@ -87,15 +89,18 @@ result.images[0].save("knight.png")
 from tinysd import SDImageGenerator
 
 generator = SDImageGenerator(
-    base_model_id="checkpoints/myModel_v10.safetensors",  # "xl" in the name selects the SDXL pipeline
+    base_model_id="checkpoints/myModel_v10.safetensors",
     lora_weight_path=None,
     vae_weight_path=None,
-    text_inversion_embedding_path="embeddings/ng_deepnegative_v1_75t.pt",
+    text_inversion_embedding_path=[
+        "embeddings/ng_deepnegative_v1_75t.pt",
+        "embeddings/badhandv4.pt",
+    ],
 )
 
 result = generator.generate_images(
     positive_prompt="a cozy cabin in a snowy forest",
-    negative_prompt="ng_deepnegative_v1_75t, blurry",  # embedding is registered under this token
+    negative_prompt="ng_deepnegative_v1_75t, badhandv4, blurry",  # registered by filename stem
 )
 ```
 
@@ -181,5 +186,6 @@ pytest
 ## Notes
 
 - The safety checker is disabled for SD 1.x pipelines.
-- The SD vs. SDXL choice is based on whether `"xl"` appears in the model ID or path.
+- SD vs. SDXL is auto-detected from `.safetensors` headers, `model_index.json`, or model naming (and can be overridden with `is_sdxl=True/False`).
+- Hugging Face repos with only `fp16` weights (e.g. `RunDiffusion/Juggernaut-XL-v9`) or only monolithic `.safetensors` files (e.g. `cyberdelia/CyberRealistic`) are handled automatically.
 - `clip_skip` applies only to SD 1.x. SDXL always uses the penultimate hidden states.

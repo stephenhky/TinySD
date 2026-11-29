@@ -98,6 +98,33 @@ class TestGenerateImage(unittest.TestCase):
         self.assertEqual(kw["negative_prompt_embeds"], "emb[b]")
         self.assertEqual(kw["negative_pooled_prompt_embeds"], "pool[b]")
         self.assertEqual(kw["output_type"], "pil")
+        self.assertNotIn("cross_attention_kwargs", kw)
+
+    def test_multivector_textual_inversion_expanded(self):
+        self.compel.side_effect = lambda p: f"emb[{p}]"
+        pipe = _sd_pipe()
+        pipe.tokenizer.added_tokens_encoder = {
+            "EasyNegative": 49408,
+            "EasyNegative_1": 49409,
+            "EasyNegative_2": 49410,
+            "badhandv4": 49411,
+            "badhandv4_1": 49412,
+        }
+        gen.generate_image("portrait", "(EasyNegative:0.8), badhandv4, blurry", pipe)
+        _, kw = pipe.call_args
+        self.assertEqual(
+            kw["negative_prompt_embeds"],
+            "emb[(EasyNegative EasyNegative_1 EasyNegative_2)0.8, badhandv4 badhandv4_1, blurry]",
+        )
+
+    def test_lora_scale_forwarded_and_default_used(self):
+        pipe = _sd_pipe()
+        pipe._tinysd_lora_scale = 0.6
+        gen.generate_image("a", "b", pipe)
+        self.assertEqual(pipe.call_args.kwargs["cross_attention_kwargs"], {"scale": 0.6})
+
+        gen.generate_image("a", "b", pipe, lora_scale=0.35)
+        self.assertEqual(pipe.call_args.kwargs["cross_attention_kwargs"], {"scale": 0.35})
 
 
 if __name__ == "__main__":

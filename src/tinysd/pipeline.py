@@ -1,8 +1,9 @@
 """Construction of Stable Diffusion / SDXL pipelines with optional VAE, LoRA and embeddings."""
 
+import json
 import os
 from os import PathLike
-from typing import Union, Literal, Optional
+from typing import Dict, List, Literal, Optional, Sequence, Tuple, Union
 import warnings
 
 import torch
@@ -11,58 +12,476 @@ from diffusers import (
     StableDiffusionPipeline,
     StableDiffusionXLPipeline,
 )
+from huggingface_hub import hf_hub_download, list_repo_files
+from safetensors import safe_open
 from safetensors.torch import load_file
 from transformers import AutoModel, AutoTokenizer
 
 from .schedulers import set_scheduler
-from .utils import _ensure_text_model_attr
+from .utils import _ensure_text_model_attr, _is_sdxl_pipeline
 
 #: Deprecated model IDs mapped to their current Hugging Face Hub location.
 MODEL_ID_ALIASES = {
     "runwayml/stable-diffusion-v1-5": "stable-diffusion-v1-5/stable-diffusion-v1-5",
 }
 
+_CHECKPOINT_EXTS = (".safetensors", ".ckpt")
+_EMBEDDING_EXTS = (".pt", ".safetensors", ".bin", ".ckpt")
+_WEIGHT_FILE_EXTS = (".safetensors", ".ckpt", ".pt", ".bin")
+
+
+def _normalize_hf_url(spec: str) -> str:
+    """Rewrite Hugging Face ``/blob/`` file URLs to direct ``/resolve/`` download URLs."""
+    if spec.startswith(("http://huggingface.co/", "https://huggingface.co/")) and "/blob/" in spec:
+        return spec.replace("/blob/", "/resolve/", 1)
+    return spec
+
+
+def _resolve_hub_file_subpath(spec: str) -> str:
+    """Resolve ``org/repo/path/to/file.ext`` or ``datasets/org/repo/file.ext`` via Hugging Face Hub.
+
+    Local paths, URLs, and standard two-part ``org/repo`` Hub IDs are returned unchanged.
+    """
+    spec = _normalize_hf_url(spec)
+    if (
+        os.path.exists(spec)
+        or spec.startswith(("http://", "https://", "/", "./", "../", "~"))
+        or "\\" in spec
+    ):
+        return spec
+
+    clean = spec.split("?", 1)[0]
+    if not clean.lower().endswith(_WEIGHT_FILE_EXTS):
+        return spec
+
+    parts = [p for p in clean.split("/") if p]
+    if len(parts) >= 4 and parts[0] == "datasets":
+        repo_id = f"{parts[1]}/{parts[2]}"
+        filename = "/".join(parts[3:])
+        return hf_hub_download(repo_id=repo_id, filename=filename, repo_type="dataset")
+    if len(parts) >= 3:
+        repo_id = f"{parts[0]}/{parts[1]}"
+        filename = "/".join(parts[2:])
+        return hf_hub_download(repo_id=repo_id, filename=filename)
+    return spec
+
+
+def _is_single_file_checkpoint(model_id: str) -> bool:
+    """Return whether ``model_id`` points to a single-file ``.safetensors``/``.ckpt`` checkpoint."""
+    if os.path.isfile(model_id) and model_id.lower().endswith(_CHECKPOINT_EXTS):
+        return True
+    if model_id.startswith(("http://", "https://")):
+        url_path = model_id.split("?", 1)[0].lower()
+        return url_path.endswith(_CHECKPOINT_EXTS)
+    return False
+
+
+def _detect_is_sdxl(model_id: str) -> bool:
+    """Detect whether ``model_id`` targets SDXL rather than Stable Diffusion 1.x/2.x."""
+    if os.path.isfile(model_id):
+        if model_id.lower().endswith(".safetensors") and os.path.getsize(model_id) > 0:
+            try:
+                with safe_open(model_id, framework="pt") as f:
+                    keys = list(f.keys())
+                if any(k.startswith(("conditioner.embedders.1.", "text_encoder_2.")) for k in keys):
+                    return True
+                if any(k.startswith(("cond_stage_model.", "first_stage_model.", "text_encoder.")) for k in keys):
+                    return False
+            except Exception:
+                pass
+        name = os.path.basename(model_id).lower()
+        return "xl" in name or "helloworld" in name
+
+    if os.path.isdir(model_id):
+        index_path = os.path.join(model_id, "model_index.json")
+        if os.path.isfile(index_path):
+            try:
+                with open(index_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                cls_name = str(data.get("_class_name", ""))
+                if cls_name:
+                    return "xl" in cls_name.lower()
+            except Exception:
+                pass
+        name = os.path.basename(os.path.normpath(model_id)).lower()
+        return "xl" in name or "helloworld" in name
+
+    lowered = model_id.lower()
+    return "xl" in lowered or "helloworld" in lowered
+
+
+def _is_missing_variant_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` indicates missing un-suffixed weight files (e.g. fp16-only repos)."""
+    msg = str(exc).lower()
+    return "no file named" in msg or ("variant" in msg and "safetensors" in msg)
+
+
+def _is_sdxl_mismatch_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` indicates an SDXL repository was loaded with ``StableDiffusionPipeline``."""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in ("feature_extractor", "text_encoder_2", "stablediffusionxl", "addition_embed_type")
+    )
+
+
+def _select_hub_checkpoint_file(files: Sequence[str], prefer_fp16: bool) -> Optional[str]:
+    """Pick the best monolithic checkpoint file from a single-file Hugging Face repository."""
+    candidates = [
+        f for f in files
+        if f.lower().endswith(_CHECKPOINT_EXTS)
+        and not any(
+            part in f.lower()
+            for part in ("vae/", "lora/", "embeddings/", "textual_inversion", "controlnet")
+        )
+    ]
+    if not candidates:
+        return None
+
+    non_inpaint = [f for f in candidates if "inpaint" not in f.lower()]
+    pool = non_inpaint or candidates
+
+    def _score(fname: str) -> Tuple[int, int, int, str]:
+        low = fname.lower()
+        is_safetensors = 1 if low.endswith(".safetensors") else 0
+        is_root = 1 if "/" not in fname else 0
+        fp16_match = (1 if "fp16" in low else 0) if prefer_fp16 else (1 if "fp16" not in low else 0)
+        return (is_safetensors, is_root, fp16_match, fname)
+
+    return max(pool, key=_score)
+
+
+def _from_pretrained_with_variant_fallback(
+    cls,
+    model_id: str,
+    dtype: torch.dtype,
+    variant: Optional[str],
+    extra_kwargs: dict,
+):
+    """Call ``cls.from_pretrained`` and automatically retry with ``variant='fp16'`` if needed."""
+    if variant is not None:
+        return cls.from_pretrained(model_id, torch_dtype=dtype, variant=variant, **extra_kwargs)
+    try:
+        return cls.from_pretrained(model_id, torch_dtype=dtype, **extra_kwargs)
+    except (OSError, ValueError) as exc:
+        if _is_missing_variant_error(exc):
+            return cls.from_pretrained(model_id, torch_dtype=dtype, variant="fp16", **extra_kwargs)
+        raise
+
+
+def _load_vae(
+    pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
+    vae_input_path: Optional[Union[PathLike, str]],
+    dtype: torch.dtype,
+    use_cuda: bool,
+    variant: Optional[str] = None,
+) -> bool:
+    """Load an optional custom VAE into ``pipe``. Returns ``True`` if a custom VAE was loaded."""
+    if vae_input_path is None:
+        return False
+    vae_path_str = vae_input_path if isinstance(vae_input_path, str) else vae_input_path.as_posix()
+    vae_path_str = vae_path_str.strip()
+    if not vae_path_str or vae_path_str == ".":
+        return False
+
+    vae_path_str = _resolve_hub_file_subpath(vae_path_str)
+    is_single_vae = os.path.isfile(vae_path_str) or (
+        vae_path_str.startswith(("http://", "https://"))
+        and vae_path_str.split("?", 1)[0].lower().endswith(_WEIGHT_FILE_EXTS)
+    )
+
+    if is_single_vae:
+        try:
+            pipe.vae = AutoencoderKL.from_single_file(vae_path_str, torch_dtype=dtype)
+        except Exception:
+            if not os.path.isfile(vae_path_str):
+                raise
+            if vae_path_str.lower().endswith(".safetensors"):
+                vae_weights = load_file(vae_path_str)
+            else:
+                raw = torch.load(vae_path_str, map_location="cpu", weights_only=False)
+                vae_weights = raw["state_dict"] if isinstance(raw, dict) and "state_dict" in raw else raw
+            pipe.vae.load_state_dict(vae_weights, strict=False)
+    else:
+        pipe.vae = _from_pretrained_with_variant_fallback(
+            AutoencoderKL, vae_path_str, dtype, variant, {}
+        )
+
+    if use_cuda:
+        pipe.vae = pipe.vae.to("cuda", dtype=dtype)
+    return True
+
+
+def _load_single_lora(
+    pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
+    lora_spec: Union[PathLike, str],
+    adapter_name: Optional[str] = None,
+) -> bool:
+    """Load a single LoRA file, directory, or Hub repo ID into ``pipe``."""
+    lora_path_str = lora_spec if isinstance(lora_spec, str) else lora_spec.as_posix()
+    lora_path_str = lora_path_str.strip()
+    if not lora_path_str or lora_path_str == ".":
+        return False
+
+    lora_path_str = _resolve_hub_file_subpath(lora_path_str)
+    adapter_kw = {"adapter_name": adapter_name} if adapter_name is not None else {}
+
+    if os.path.isfile(lora_path_str):
+        pipe.load_lora_weights(
+            os.path.dirname(lora_path_str) or ".",
+            weight_name=os.path.basename(lora_path_str),
+            **adapter_kw,
+        )
+    elif os.path.isdir(lora_path_str):
+        default_file = os.path.join(lora_path_str, "pytorch_lora_weights.safetensors")
+        if os.path.isfile(default_file):
+            pipe.load_lora_weights(
+                lora_path_str,
+                weight_name="pytorch_lora_weights.safetensors",
+                **adapter_kw,
+            )
+        else:
+            safetensor_files = sorted(
+                f for f in os.listdir(lora_path_str) if f.lower().endswith(".safetensors")
+            )
+            if len(safetensor_files) == 1:
+                pipe.load_lora_weights(lora_path_str, weight_name=safetensor_files[0], **adapter_kw)
+            else:
+                pipe.load_lora_weights(lora_path_str, **adapter_kw)
+    else:
+        try:
+            pipe.load_lora_weights(lora_path_str, **adapter_kw)
+        except (OSError, ValueError) as exc:
+            if "pytorch_lora_weights" not in str(exc) and "no file named" not in str(exc).lower():
+                raise
+            repo_files = [
+                f for f in list_repo_files(lora_path_str)
+                if f.lower().endswith(".safetensors")
+            ]
+            if not repo_files:
+                raise
+            pipe.load_lora_weights(lora_path_str, weight_name=repo_files[0], **adapter_kw)
+    return True
+
+
+def _load_loras(
+    pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
+    lora_weights_path: Optional[Union[PathLike, str, Sequence[Union[PathLike, str]]]],
+    lora_scale: Optional[Union[float, Sequence[float]]] = None,
+) -> None:
+    """Load one or more LoRA adapters and configure optional adapter scaling."""
+    if lora_weights_path is None:
+        return
+
+    if isinstance(lora_weights_path, (list, tuple)):
+        items = [p for p in lora_weights_path if p is not None and str(p).strip()]
+        if not items:
+            return
+        adapter_names: List[str] = []
+        for idx, item in enumerate(items):
+            name = f"lora_{idx}"
+            if _load_single_lora(pipe, item, adapter_name=name):
+                adapter_names.append(name)
+        if not adapter_names:
+            return
+        if isinstance(lora_scale, (list, tuple)):
+            if len(lora_scale) != len(adapter_names):
+                raise ValueError(
+                    f"lora_scale length ({len(lora_scale)}) must match loaded LoRAs ({len(adapter_names)})."
+                )
+            weights = [float(w) for w in lora_scale]
+        elif lora_scale is not None:
+            weights = [float(lora_scale)] * len(adapter_names)
+        else:
+            weights = [1.0] * len(adapter_names)
+        pipe.set_adapters(adapter_names, adapter_weights=weights)
+    else:
+        loaded = _load_single_lora(pipe, lora_weights_path)
+        if loaded and lora_scale is not None:
+            if isinstance(lora_scale, (list, tuple)):
+                if len(lora_scale) != 1:
+                    raise ValueError("Single LoRA expects a float lora_scale or a 1-element sequence.")
+                pipe._tinysd_lora_scale = float(lora_scale[0])
+            else:
+                pipe._tinysd_lora_scale = float(lora_scale)
+
+
+def _infer_embedding_token(path_str: str) -> Optional[str]:
+    """Infer the trigger token from an embedding filename stem (A1111 convention)."""
+    clean = path_str.split("?", 1)[0].rstrip("/\\")
+    basename = os.path.basename(clean)
+    stem, ext = os.path.splitext(basename)
+    if ext.lower() in _EMBEDDING_EXTS and stem:
+        return stem
+    return None
+
+
+def _read_embedding_state_dict(path_str: str):
+    """Load an embedding file's state dict from disk (``.safetensors`` or PyTorch ``.pt``/``.bin``)."""
+    if path_str.lower().endswith(".safetensors"):
+        return load_file(path_str)
+    return torch.load(path_str, map_location="cpu", weights_only=False)
+
+
+def _load_single_textual_inversion(
+    pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
+    raw_path: Union[PathLike, str],
+    explicit_token: Optional[str] = None,
+) -> None:
+    """Load one textual inversion embedding into SD 1.x or dual-encoder SDXL pipelines."""
+    orig_str = raw_path if isinstance(raw_path, str) else raw_path.as_posix()
+    orig_str = orig_str.strip()
+    if not orig_str or orig_str == ".":
+        return
+
+    token = explicit_token if explicit_token else _infer_embedding_token(orig_str)
+    resolved_path = _resolve_hub_file_subpath(orig_str)
+    is_xl = _is_sdxl_pipeline(pipe)
+
+    if is_xl and os.path.isfile(resolved_path) and os.path.getsize(resolved_path) > 0:
+        state_dict = _read_embedding_state_dict(resolved_path)
+        if isinstance(state_dict, dict) and "clip_l" in state_dict and "clip_g" in state_dict:
+            tok = token or "textual_inversion"
+            pipe.load_textual_inversion(
+                state_dict["clip_l"],
+                token=tok,
+                text_encoder=pipe.text_encoder,
+                tokenizer=pipe.tokenizer,
+            )
+            pipe.load_textual_inversion(
+                state_dict["clip_g"],
+                token=tok,
+                text_encoder=pipe.text_encoder_2,
+                tokenizer=pipe.tokenizer_2,
+            )
+            return
+
+    token_kw = {"token": token} if token is not None else {}
+    try:
+        pipe.load_textual_inversion(resolved_path, **token_kw)
+    except Exception:
+        if not (os.path.isfile(resolved_path) and not resolved_path.lower().endswith(".safetensors")):
+            raise
+        state_dict = torch.load(resolved_path, map_location="cpu", weights_only=False)
+        if is_xl and isinstance(state_dict, dict) and "clip_l" in state_dict and "clip_g" in state_dict:
+            tok = token or "textual_inversion"
+            pipe.load_textual_inversion(
+                state_dict["clip_l"],
+                token=tok,
+                text_encoder=pipe.text_encoder,
+                tokenizer=pipe.tokenizer,
+            )
+            pipe.load_textual_inversion(
+                state_dict["clip_g"],
+                token=tok,
+                text_encoder=pipe.text_encoder_2,
+                tokenizer=pipe.tokenizer_2,
+            )
+        else:
+            pipe.load_textual_inversion(state_dict, **token_kw)
+
+
+def _load_textual_inversions(
+    pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
+    embedding_path: Optional[
+        Union[PathLike, str, Sequence[Union[PathLike, str]], Dict[str, Union[PathLike, str]]]
+    ],
+    embedding_token: Optional[Union[str, Sequence[str]]] = None,
+) -> None:
+    """Load one or more textual inversion embeddings into ``pipe``."""
+    if embedding_path is None:
+        return
+
+    if isinstance(embedding_path, dict):
+        for tok, path in embedding_path.items():
+            _load_single_textual_inversion(pipe, path, explicit_token=tok)
+    elif isinstance(embedding_path, (list, tuple)):
+        items = [p for p in embedding_path if p is not None and str(p).strip()]
+        if not items:
+            return
+        if isinstance(embedding_token, (list, tuple)):
+            if len(embedding_token) != len(items):
+                raise ValueError(
+                    f"text_inversion_token length ({len(embedding_token)}) must match "
+                    f"text_inversion_embedding_path length ({len(items)})."
+                )
+            tokens: Sequence[Optional[str]] = list(embedding_token)
+        elif isinstance(embedding_token, str):
+            if len(items) != 1:
+                raise ValueError(
+                    "Provide a list of tokens when loading multiple textual inversion embeddings."
+                )
+            tokens = [embedding_token]
+        else:
+            tokens = [None] * len(items)
+        for item, tok in zip(items, tokens):
+            _load_single_textual_inversion(pipe, item, explicit_token=tok)
+    else:
+        if isinstance(embedding_token, (list, tuple)):
+            if len(embedding_token) != 1:
+                raise ValueError("Single textual inversion embedding expects a single token string.")
+            tok = embedding_token[0]
+        else:
+            tok = embedding_token
+        _load_single_textual_inversion(pipe, embedding_path, explicit_token=tok)
+
 
 def get_stable_diffusion_pipeline(
         base_model_id: Union[Literal["runwayml/stable-diffusion-v1-5", "stable-diffusion-v1-5/stable-diffusion-v1-5", "stabilityai/stable-diffusion-xl-base-1.0"], str],
-        lora_weights_path: Optional[Union[PathLike, str]],
+        lora_weights_path: Optional[Union[PathLike, str, Sequence[Union[PathLike, str]]]],
         vae_input_path: Optional[Union[PathLike, str]],
         cuda: bool = True,     # quite impractical without CUDA
         text_encoder_id: Optional[str] = None,
         tokenizer_id: Optional[str] = None,
-        text_inversion_embedding_path: Optional[Union[PathLike, str]] = None,
+        text_inversion_embedding_path: Optional[
+            Union[PathLike, str, Sequence[Union[PathLike, str]], Dict[str, Union[PathLike, str]]]
+        ] = None,
         scheduler_name: str = "Euler",
+        variant: Optional[str] = None,
+        is_sdxl: Optional[bool] = None,
+        text_inversion_token: Optional[Union[str, Sequence[str]]] = None,
+        lora_scale: Optional[Union[float, Sequence[float]]] = None,
 ) -> Union[StableDiffusionPipeline, StableDiffusionXLPipeline]:
     """Load a Stable Diffusion (1.x) or SDXL pipeline and apply optional add-ons.
 
-    The pipeline class is chosen by whether ``"xl"`` appears in the model ID. Single
-    ``.safetensors``/``.ckpt`` files are loaded with ``from_single_file``; anything
-    else with ``from_pretrained``. The safety checker is disabled for SD 1.x.
+    SDXL vs. SD 1.x is detected automatically from checkpoint metadata/configs or model
+    naming (unless ``is_sdxl`` is explicitly set). Single ``.safetensors``/``.ckpt``
+    files and URLs are loaded with ``from_single_file``; Diffusers directories and Hub
+    repositories are loaded with ``from_pretrained`` (with automatic ``variant="fp16"``
+    and single-file Hub repository fallbacks). The safety checker is disabled for SD 1.x.
 
     Args:
-        base_model_id: Hugging Face model ID, local diffusers directory, or local
-            single-file checkpoint. Deprecated IDs in :data:`MODEL_ID_ALIASES` are
-            resolved automatically.
-        lora_weights_path: Path to a LoRA weights file, a directory containing
-            ``pytorch_lora_weights.safetensors``, or a Hub repo ID. ``None`` or an
-            empty string skips LoRA loading.
-        vae_input_path: Path to a single-file VAE, or a diffusers VAE directory/repo
-            ID. ``None`` or an empty string keeps the built-in VAE.
+        base_model_id: Hugging Face model ID, ``org/repo/file.safetensors`` subpath,
+            direct checkpoint URL, local diffusers directory, or local single-file
+            checkpoint. Deprecated IDs in :data:`MODEL_ID_ALIASES` are resolved
+            automatically.
+        lora_weights_path: Path, directory, Hub repo ID, or list of LoRA specs to load.
+            ``None`` or an empty string skips LoRA loading.
+        vae_input_path: Path to a single-file VAE, or a diffusers VAE directory/repo ID.
+            ``None`` or an empty string keeps the built-in VAE.
         cuda: Use CUDA with float16 if available; otherwise CPU with float32.
         text_encoder_id: Optional custom text encoder ID. Must be given together
             with ``tokenizer_id``.
         tokenizer_id: Optional custom tokenizer ID. Must be given together with
             ``text_encoder_id``.
-        text_inversion_embedding_path: Optional textual inversion embedding, loaded
-            under the token ``ng_deepnegative_v1_75t``.
+        text_inversion_embedding_path: Optional textual inversion path, list of paths,
+            or ``{token: path}`` mapping. By default each file is registered under its
+            filename stem (e.g. ``ng_deepnegative_v1_75t.pt`` ->
+            ``ng_deepnegative_v1_75t``, ``EasyNegative.safetensors`` -> ``EasyNegative``).
+            Dual-encoder SDXL embeddings (``clip_l`` + ``clip_g``) are supported.
         scheduler_name: A scheduler name from :data:`tinysd.schedulers.SCHEDULERS`.
+        variant: Optional weight variant (e.g. ``"fp16"``) passed to ``from_pretrained``.
+            When ``None``, missing un-suffixed weights automatically fall back to ``"fp16"``.
+        is_sdxl: Optional explicit override for SDXL (``True``) vs. SD 1.x (``False``).
+        text_inversion_token: Optional custom trigger token(s) overriding filename stems.
+        lora_scale: Optional weight scale (float or per-LoRA list of floats) for LoRAs.
 
     Returns:
         The configured :class:`StableDiffusionPipeline` or
         :class:`StableDiffusionXLPipeline`.
 
     Raises:
-        ValueError: If ``scheduler_name`` is unknown.
+        ValueError: If ``scheduler_name`` is unknown or LoRA/token lengths mismatch.
 
     Warns:
         UserWarning: If only one of ``text_encoder_id`` / ``tokenizer_id`` is given;
@@ -71,15 +490,17 @@ def get_stable_diffusion_pipeline(
     resolved_model_id = str(base_model_id).strip()
     if resolved_model_id in MODEL_ID_ALIASES and not os.path.exists(resolved_model_id):
         resolved_model_id = MODEL_ID_ALIASES[resolved_model_id]
+    resolved_model_id = _resolve_hub_file_subpath(resolved_model_id)
 
     use_cuda = bool(cuda and torch.cuda.is_available())
     dtype = torch.float16 if use_cuda else torch.float32
 
-    is_xl = "xl" in resolved_model_id.lower()
-    pipeline_cls = StableDiffusionXLPipeline if is_xl else StableDiffusionPipeline
+    xl_flag = is_sdxl if is_sdxl is not None else _detect_is_sdxl(resolved_model_id)
+    loaded_xl = xl_flag
+    pipeline_cls = StableDiffusionXLPipeline if xl_flag else StableDiffusionPipeline
 
     extra_kwargs = {}
-    if not is_xl:
+    if not xl_flag:
         extra_kwargs["safety_checker"] = None  # Disable for freedom
 
     if text_encoder_id is not None and tokenizer_id is not None:
@@ -90,55 +511,65 @@ def get_stable_diffusion_pipeline(
     elif (text_encoder_id is not None) ^ (tokenizer_id is not None):
         warnings.warn("You must give `text_encoder_id` and `tokenizer_id` a value or both None! Now it is assumed both are None!")
 
-    if os.path.isfile(resolved_model_id) and resolved_model_id.endswith((".safetensors", ".ckpt")):
+    if _is_single_file_checkpoint(resolved_model_id):
         pipe = pipeline_cls.from_single_file(
             resolved_model_id,
             torch_dtype=dtype,
             **extra_kwargs,
         )
     else:
-        pipe = pipeline_cls.from_pretrained(
-            resolved_model_id,
-            torch_dtype=dtype,
-            **extra_kwargs,
-        )
+        try:
+            pipe = _from_pretrained_with_variant_fallback(
+                pipeline_cls, resolved_model_id, dtype, variant, extra_kwargs
+            )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            if is_sdxl is None and pipeline_cls is StableDiffusionPipeline and _is_sdxl_mismatch_error(exc):
+                loaded_xl = True
+                xl_kwargs = {k: v for k, v in extra_kwargs.items() if k != "safety_checker"}
+                pipe = _from_pretrained_with_variant_fallback(
+                    StableDiffusionXLPipeline, resolved_model_id, dtype, variant, xl_kwargs
+                )
+            elif (
+                isinstance(exc, OSError)
+                and "model_index.json" in str(exc).lower()
+                and not os.path.exists(resolved_model_id)
+            ):
+                repo_files = list_repo_files(resolved_model_id)
+                ckpt_file = _select_hub_checkpoint_file(repo_files, prefer_fp16=(dtype == torch.float16))
+                if ckpt_file is None:
+                    raise exc
+                ckpt_path = hf_hub_download(repo_id=resolved_model_id, filename=ckpt_file)
+                loaded_xl = is_sdxl if is_sdxl is not None else _detect_is_sdxl(ckpt_path)
+                single_cls = StableDiffusionXLPipeline if loaded_xl else StableDiffusionPipeline
+                single_kwargs = (
+                    {k: v for k, v in extra_kwargs.items() if k != "safety_checker"}
+                    if loaded_xl
+                    else extra_kwargs
+                )
+                pipe = single_cls.from_single_file(ckpt_path, torch_dtype=dtype, **single_kwargs)
+            else:
+                raise
 
     if use_cuda:
         pipe = pipe.to("cuda")
 
     set_scheduler(pipe, scheduler_name)
 
-    if vae_input_path is not None:
-        vae_path_str = vae_input_path if isinstance(vae_input_path, str) else vae_input_path.as_posix()
-        if len(vae_path_str) > 0:
-            if os.path.isfile(vae_path_str):
-                try:
-                    pipe.vae = AutoencoderKL.from_single_file(vae_path_str, torch_dtype=dtype)
-                except Exception:
-                    vae_weights = load_file(vae_path_str)
-                    pipe.vae.load_state_dict(vae_weights, strict=False)
-            else:
-                pipe.vae = AutoencoderKL.from_pretrained(vae_path_str, torch_dtype=dtype)
-            if use_cuda:
-                pipe.vae = pipe.vae.to("cuda", dtype=dtype)
+    custom_vae_loaded = _load_vae(pipe, vae_input_path, dtype, use_cuda, variant=variant)
+    if (
+        not custom_vae_loaded
+        and use_cuda
+        and loaded_xl
+        and hasattr(getattr(pipe, "vae", None), "register_to_config")
+    ):
+        pipe.vae.register_to_config(force_upcast=True)
 
-    if lora_weights_path is not None:
-        lora_path_str = lora_weights_path if isinstance(lora_weights_path, str) else lora_weights_path.as_posix()
-        if len(lora_path_str) > 0:
-            if os.path.isfile(lora_path_str):
-                pipe.load_lora_weights(
-                    os.path.dirname(lora_path_str) or ".",
-                    weight_name=os.path.basename(lora_path_str),
-                )
-            elif os.path.isdir(lora_path_str) and os.path.isfile(
-                os.path.join(lora_path_str, "pytorch_lora_weights.safetensors")
-            ):
-                pipe.load_lora_weights(lora_path_str, weight_name="pytorch_lora_weights.safetensors")
-            else:
-                pipe.load_lora_weights(lora_path_str)
-
-    if text_inversion_embedding_path is not None:
-        pipe.load_textual_inversion(text_inversion_embedding_path, token='ng_deepnegative_v1_75t')
+    _load_loras(pipe, lora_weights_path, lora_scale=lora_scale)
+    _load_textual_inversions(
+        pipe,
+        text_inversion_embedding_path,
+        embedding_token=text_inversion_token,
+    )
 
     _ensure_text_model_attr(getattr(pipe, "text_encoder", None))
     _ensure_text_model_attr(getattr(pipe, "text_encoder_2", None))

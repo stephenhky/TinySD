@@ -21,17 +21,34 @@ class TestSDImageGenerator(unittest.TestCase):
             "model", Path("/x/lora.safetensors"), "/y/vae.safetensors",
             text_encoder_id="e", tokenizer_id="t", cuda=False,
             text_inversion_embedding_path="emb.pt", scheduler_name="DDIM",
+            variant="fp16", is_sdxl=True, text_inversion_token="tok_neg", lora_scale=0.7,
         )
         args, kwargs = self.get_pipe.call_args
         self.assertEqual(args, ("model", "/x/lora.safetensors", Path("/y/vae.safetensors")))
         self.assertEqual(
             kwargs,
-            dict(text_encoder_id="e", tokenizer_id="t", cuda=False,
-                 text_inversion_embedding_path="emb.pt", scheduler_name="DDIM"),
+            dict(
+                text_encoder_id="e",
+                tokenizer_id="t",
+                cuda=False,
+                text_inversion_embedding_path="emb.pt",
+                scheduler_name="DDIM",
+                variant="fp16",
+                is_sdxl=True,
+                text_inversion_token="tok_neg",
+                lora_scale=0.7,
+            ),
         )
         self.assertEqual(g._lora_file_name, "lora.safetensors")
         self.assertEqual(g._vae_file_name, "vae.safetensors")
         self.assertIs(g._pipe, self.get_pipe.return_value)
+
+    def test_empty_strings_and_multiple_loras(self):
+        g = gmod.SDImageGenerator("model", [Path("/x/l1.safetensors"), "/y/l2.safetensors"], "")
+        args, _ = self.get_pipe.call_args
+        self.assertEqual(args, ("model", ["/x/l1.safetensors", "/y/l2.safetensors"], None))
+        self.assertEqual(g._lora_file_name, "l1.safetensors, l2.safetensors")
+        self.assertIsNone(g._vae_file_name)
 
     def test_init_string_lora_and_path_vae(self):
         g = gmod.SDImageGenerator("model", "/x/lora.pt", Path("/y/vae.pt"))
