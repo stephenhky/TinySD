@@ -1,6 +1,7 @@
 """Low-level image generation with Compel prompt weighting."""
 
-from typing import Union, Optional
+import re
+from typing import Dict, List, Optional, Union
 
 import PIL.Image
 import torch
@@ -9,6 +10,67 @@ from diffusers import StableDiffusionPipeline, StableDiffusionXLPipeline
 
 from .prompt import convert_a1111_to_compel
 from .utils import _ensure_text_model_attr, _is_sdxl_pipeline
+
+
+def _get_multivector_token_map(tokenizer) -> Dict[str, str]:
+    """Build ``{token: 'token token_1 ...'}`` for multi-vector textual inversions."""
+    if tokenizer is None:
+        return {}
+    added = getattr(tokenizer, "added_tokens_encoder", None)
+    if not isinstance(added, dict):
+        get_added = getattr(tokenizer, "get_added_vocab", None)
+        added = get_added() if callable(get_added) else None
+    if not isinstance(added, dict) or not added:
+        return {}
+
+    vocab = set(added.keys())
+    candidates = {tok for tok in vocab if f"{tok}_1" in vocab}
+    if not candidates:
+        return {}
+
+    # Exclude tokens that are themselves continuation vectors of another candidate.
+    continuation_tokens = set()
+    for tok in candidates:
+        idx = 1
+        while f"{tok}_{idx}" in vocab:
+            continuation_tokens.add(f"{tok}_{idx}")
+            idx += 1
+
+    mapping: Dict[str, str] = {}
+    for tok in candidates - continuation_tokens:
+        vectors = [tok]
+        idx = 1
+        while f"{tok}_{idx}" in vocab:
+            vectors.append(f"{tok}_{idx}")
+            idx += 1
+        mapping[tok] = " ".join(vectors)
+    return mapping
+
+
+def _expand_textual_inversions_in_text(text: str, mapping: Dict[str, str]) -> str:
+    """Expand multi-vector textual inversion tokens while preserving Compel syntax."""
+    if not text or not mapping:
+        return text
+    for tok in sorted(mapping.keys(), key=len, reverse=True):
+        prefix = r"(?<!\w)" if re.match(r"^\w", tok) else ""
+        suffix = r"(?!\w)" if re.search(r"\w$", tok) else r"(?!_\d+\b)"
+        pattern = f"{prefix}{re.escape(tok)}{suffix}"
+        expansion = mapping[tok]
+        text = re.sub(pattern, lambda _m, exp=expansion: exp, text)
+    return text
+
+
+def _expand_textual_inversions(
+    prompt: Union[str, List[str]],
+    tokenizer,
+) -> Union[str, List[str]]:
+    """Expand multi-vector textual inversion tokens in a prompt or list of prompts."""
+    mapping = _get_multivector_token_map(tokenizer)
+    if not mapping:
+        return prompt
+    if isinstance(prompt, list):
+        return [_expand_textual_inversions_in_text(p, mapping) for p in prompt]
+    return _expand_textual_inversions_in_text(prompt, mapping)
 
 
 def generate_image(
@@ -22,11 +84,13 @@ def generate_image(
         seed: Optional[int] = None,
         clip_skip: int = 1,
         convert_a1111_syntax: bool = True,
+        lora_scale: Optional[float] = None,
 ) -> list[PIL.Image.Image]:
     """Generate images from weighted prompts using a loaded pipeline.
 
-    Prompts are encoded with Compel (supporting long prompts and weighting), padded
-    to the same length, and passed to the pipeline as embeddings.
+    Prompts are encoded with Compel (supporting long prompts, weighting, and
+    multi-vector textual inversion tokens), padded to the same length, and passed
+    to the pipeline as embeddings.
 
     Args:
         positive_prompt: Prompt or list of prompts (one image per prompt).
@@ -42,6 +106,7 @@ def generate_image(
         clip_skip: For SD 1.x, values ``>= 2`` use the penultimate CLIP hidden
             states. Ignored for SDXL, which always uses the penultimate layer.
         convert_a1111_syntax: Convert A1111 prompt syntax to Compel syntax first.
+        lora_scale: Optional LoRA attention scale override for this call.
 
     Returns:
         The list of generated PIL images.
@@ -57,6 +122,10 @@ def generate_image(
         else:
             negative_prompt = convert_a1111_to_compel(negative_prompt)
 
+    tokenizer = getattr(stable_diffusion_pipeline, "tokenizer", None)
+    positive_prompt = _expand_textual_inversions(positive_prompt, tokenizer)
+    negative_prompt = _expand_textual_inversions(negative_prompt, tokenizer)
+
     batch_size = len(positive_prompt) if isinstance(positive_prompt, list) else 1
     if seed is None:
         generator = None
@@ -68,6 +137,16 @@ def generate_image(
     _ensure_text_model_attr(getattr(stable_diffusion_pipeline, "text_encoder", None))
     _ensure_text_model_attr(getattr(stable_diffusion_pipeline, "text_encoder_2", None))
     is_xl = _is_sdxl_pipeline(stable_diffusion_pipeline)
+
+    effective_lora_scale = lora_scale
+    if effective_lora_scale is None:
+        default_scale = getattr(stable_diffusion_pipeline, "_tinysd_lora_scale", None)
+        if isinstance(default_scale, (int, float)) and not isinstance(default_scale, bool):
+            effective_lora_scale = float(default_scale)
+
+    extra_call_kwargs = {}
+    if effective_lora_scale is not None:
+        extra_call_kwargs["cross_attention_kwargs"] = {"scale": float(effective_lora_scale)}
 
     if is_xl:
         compel = Compel(
@@ -93,6 +172,7 @@ def generate_image(
             guidance_scale=guidance_scale,
             generator=generator,
             output_type="pil",
+            **extra_call_kwargs,
         )
     else:
         emb_type = (
@@ -121,6 +201,7 @@ def generate_image(
             guidance_scale=guidance_scale,
             generator=generator,
             output_type="pil",
+            **extra_call_kwargs,
         )
 
     return sd_output.images
