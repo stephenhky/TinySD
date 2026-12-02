@@ -8,6 +8,13 @@ import torch
 from compel import Compel, ReturnedEmbeddingsType
 from diffusers import StableDiffusionPipeline, StableDiffusionXLPipeline
 
+from .face import (
+    FaceAdapterMode,
+    FaceCombineStrategy,
+    FaceImagesInput,
+    build_pipeline_face_kwargs,
+    prepare_face_conditioning,
+)
 from .prompt import convert_a1111_to_compel
 from .utils import _ensure_text_model_attr, _is_sdxl_pipeline
 
@@ -73,6 +80,25 @@ def _expand_textual_inversions(
     return _expand_textual_inversions_in_text(prompt, mapping)
 
 
+def _infer_pipe_face_mode(pipe) -> Optional[FaceAdapterMode]:
+    """Return the active face-adapter mode on ``pipe``, or ``None`` if none is loaded."""
+    tagged = getattr(pipe, "_tinysd_face_adapter_mode", None)
+    if tagged in ("clip", "faceid", "faceid_plus"):
+        return tagged
+
+    unet = getattr(pipe, "unet", None)
+    proj_container = getattr(unet, "encoder_hid_proj", None)
+    proj_layers = getattr(proj_container, "image_projection_layers", None)
+    if isinstance(proj_layers, (list, tuple, torch.nn.ModuleList)) and len(proj_layers) > 0:
+        cls_name = type(proj_layers[0]).__name__
+        if "FaceIDPlus" in cls_name:
+            return "faceid_plus"
+        if "FaceID" in cls_name:
+            return "faceid"
+        return "clip"
+    return None
+
+
 def generate_image(
         positive_prompt: Union[str, list[str]],
         negative_prompt: Union[str, list[str]],
@@ -85,12 +111,19 @@ def generate_image(
         clip_skip: int = 1,
         convert_a1111_syntax: bool = True,
         lora_scale: Optional[float] = None,
+        face_images: Optional[FaceImagesInput] = None,
+        face_scale: Optional[float] = None,
+        face_combine: Optional[FaceCombineStrategy] = None,
+        crop_face: bool = True,
+        face_shortcut_scale: float = 1.0,
 ) -> list[PIL.Image.Image]:
-    """Generate images from weighted prompts using a loaded pipeline.
+    """Generate images from weighted prompts (and optional 1..N reference face photos).
 
     Prompts are encoded with Compel (supporting long prompts, weighting, and
     multi-vector textual inversion tokens), padded to the same length, and passed
-    to the pipeline as embeddings.
+    to the pipeline as embeddings. When ``face_images`` is given on a pipeline
+    configured with ``face_adapter``, face identity conditioning is injected via
+    decoupled IP-Adapter cross-attention alongside the text embeddings.
 
     Args:
         positive_prompt: Prompt or list of prompts (one image per prompt).
@@ -107,6 +140,12 @@ def generate_image(
             states. Ignored for SDXL, which always uses the penultimate layer.
         convert_a1111_syntax: Convert A1111 prompt syntax to Compel syntax first.
         lora_scale: Optional LoRA attention scale override for this call.
+        face_images: Optional reference face photograph, sequence of photographs of
+            the same person, or pre-computed :class:`tinysd.face.PreparedFaceConditioning`.
+        face_scale: Optional IP-Adapter face conditioning strength override for this call.
+        face_combine: Multi-photo FaceID pooling strategy override (``"mean"`` or ``"stack"``).
+        crop_face: For CLIP ``plus-face`` mode, crop around detected faces when possible.
+        face_shortcut_scale: Shortcut scale for ``faceid-plusv2`` adapters.
 
     Returns:
         The list of generated PIL images.
@@ -147,6 +186,57 @@ def generate_image(
     extra_call_kwargs = {}
     if effective_lora_scale is not None:
         extra_call_kwargs["cross_attention_kwargs"] = {"scale": float(effective_lora_scale)}
+
+    adapter_mode = _infer_pipe_face_mode(stable_diffusion_pipeline)
+    if face_images is not None:
+        if adapter_mode is None:
+            raise ValueError(
+                "face_images was provided, but no face IP-Adapter is loaded on the pipeline. "
+                "Pass face_adapter='plus-face' (or 'faceid', 'faceid-portrait', 'faceid-plusv2') "
+                "when constructing the pipeline or SDImageGenerator."
+            )
+        default_combine_attr = getattr(stable_diffusion_pipeline, "_tinysd_face_default_combine", None)
+        default_combine: FaceCombineStrategy = (
+            default_combine_attr if default_combine_attr in ("mean", "stack") else "mean"
+        )
+        prepared_face = prepare_face_conditioning(
+            face_images,
+            mode=adapter_mode,
+            combine=(face_combine if face_combine is not None else default_combine),
+            crop_face=crop_face,
+        )
+        default_face_scale = getattr(stable_diffusion_pipeline, "_tinysd_face_scale", 0.6)
+        effective_face_scale = (
+            float(face_scale)
+            if face_scale is not None
+            else (
+                float(default_face_scale)
+                if isinstance(default_face_scale, (int, float)) and not isinstance(default_face_scale, bool)
+                else 0.6
+            )
+        )
+        stable_diffusion_pipeline.set_ip_adapter_scale(effective_face_scale)
+        extra_call_kwargs.update(
+            build_pipeline_face_kwargs(
+                stable_diffusion_pipeline,
+                prepared_face,
+                batch_size=batch_size,
+                guidance_scale=guidance_scale,
+                shortcut_scale=face_shortcut_scale,
+            )
+        )
+    elif adapter_mode is not None:
+        # Allow pure text-to-image generation even when an IP-Adapter is attached.
+        stable_diffusion_pipeline.set_ip_adapter_scale(0.0)
+        extra_call_kwargs.update(
+            build_pipeline_face_kwargs(
+                stable_diffusion_pipeline,
+                None,
+                batch_size=batch_size,
+                guidance_scale=guidance_scale,
+                shortcut_scale=face_shortcut_scale,
+            )
+        )
 
     if is_xl:
         compel = Compel(

@@ -25,6 +25,7 @@ class TestGetStableDiffusionPipeline(unittest.TestCase):
             "list_repo_files": mock.patch.object(pl, "list_repo_files"),
             "auto_model": mock.patch.object(pl, "AutoModel"),
             "auto_tok": mock.patch.object(pl, "AutoTokenizer"),
+            "clip_vision": mock.patch.object(pl, "CLIPVisionModelWithProjection"),
             "cuda_avail": mock.patch.object(torch.cuda, "is_available", return_value=False),
         }
         self.m = {k: p.start() for k, p in patches.items()}
@@ -352,6 +353,71 @@ class TestGetStableDiffusionPipeline(unittest.TestCase):
     def test_no_textual_inversion_by_default(self):
         pl.get_stable_diffusion_pipeline("some/sd-model", None, None)
         self.sd_pipe.load_textual_inversion.assert_not_called()
+
+    def test_mps_device_auto_and_sdxl_force_upcast(self):
+        moved = self.xl_pipe.to.return_value
+        with mock.patch.object(torch.backends.mps, "is_available", return_value=True):
+            pipe = pl.get_stable_diffusion_pipeline(
+                "stabilityai/stable-diffusion-xl-base-1.0", None, None, device="auto"
+            )
+        self.xl_pipe.to.assert_called_once_with("mps")
+        moved.vae.register_to_config.assert_called_once_with(force_upcast=True)
+        self.assertIs(pipe, moved)
+
+    def test_plus_face_adapter_sdxl_registers_vit_h_encoder(self):
+        pipe = pl.get_stable_diffusion_pipeline(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            None,
+            None,
+            face_adapter="plus-face",
+            face_scale=0.7,
+        )
+        self.m["clip_vision"].from_pretrained.assert_called_once_with(
+            "h94/IP-Adapter",
+            torch_dtype=torch.float32,
+            subfolder="models/image_encoder",
+        )
+        pipe.register_modules.assert_called_once_with(
+            image_encoder=self.m["clip_vision"].from_pretrained.return_value
+        )
+        pipe.load_ip_adapter.assert_called_once_with(
+            "h94/IP-Adapter",
+            subfolder="sdxl_models",
+            weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors",
+            image_encoder_folder=None,
+        )
+        pipe.set_ip_adapter_scale.assert_called_once_with(0.7)
+        self.assertEqual(pipe._tinysd_face_adapter_mode, "clip")
+
+    def test_faceid_coexists_with_user_lora(self):
+        user_lora = self._touch("skin_detail_xl.safetensors")
+        self.xl_pipe.unet.peft_config = None
+        pipe = pl.get_stable_diffusion_pipeline(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            user_lora,
+            None,
+            lora_scale=0.5,
+            face_adapter="faceid",
+            face_scale=0.65,
+            face_lora_scale=0.9,
+        )
+        self.assertEqual(
+            pipe.load_lora_weights.call_args_list,
+            [
+                mock.call(
+                    "h94/IP-Adapter-FaceID",
+                    weight_name="ip-adapter-faceid_sdxl_lora.safetensors",
+                    adapter_name="faceid_0",
+                ),
+                mock.call(
+                    self.tmp.name,
+                    weight_name="skin_detail_xl.safetensors",
+                    adapter_name="lora_0",
+                ),
+            ],
+        )
+        pipe.set_adapters.assert_called_once_with(["faceid_0", "lora_0"], adapter_weights=[0.9, 0.5])
+        self.assertEqual(pipe._tinysd_face_adapter_mode, "faceid")
 
 
 if __name__ == "__main__":

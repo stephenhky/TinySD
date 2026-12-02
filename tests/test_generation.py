@@ -126,6 +126,52 @@ class TestGenerateImage(unittest.TestCase):
         gen.generate_image("a", "b", pipe, lora_scale=0.35)
         self.assertEqual(pipe.call_args.kwargs["cross_attention_kwargs"], {"scale": 0.35})
 
+    def test_face_conditioning_preserves_compel_text_prompts(self):
+        import PIL.Image
+
+        self.compel.side_effect = lambda p: (f"emb[{p}]", f"pool[{p}]")
+        pipe = _xl_pipe()
+        pipe._tinysd_face_adapter_mode = "clip"
+        pipe._tinysd_face_scale = 0.6
+        pipe._execution_device = torch.device("cpu")
+        pipe.dtype = torch.float32
+
+        ref1 = PIL.Image.new("RGB", (64, 64))
+        ref2 = PIL.Image.new("RGB", (64, 64))
+        gen.generate_image(
+            "1girl, (tokyo street:1.2)",
+            "[blurry]",
+            pipe,
+            face_images=[ref1, ref2],
+            face_scale=0.75,
+            crop_face=False,
+        )
+        pipe.set_ip_adapter_scale.assert_called_once_with(0.75)
+        _, kw = pipe.call_args
+        self.assertEqual(kw["prompt_embeds"], "emb[1girl, (tokyo street)1.2]")
+        self.assertEqual(kw["negative_prompt_embeds"], "emb[(blurry)-]")
+        self.assertEqual(len(kw["ip_adapter_image"]), 1)
+        self.assertEqual(len(kw["ip_adapter_image"][0]), 2)
+
+    def test_face_enabled_pipe_allows_text_only_call(self):
+        self.compel.side_effect = lambda p: f"emb[{p}]"
+        pipe = _sd_pipe()
+        pipe._tinysd_face_adapter_mode = "faceid"
+        pipe._execution_device = torch.device("cpu")
+        pipe.dtype = torch.float32
+
+        gen.generate_image("portrait", "blurry", pipe)
+        pipe.set_ip_adapter_scale.assert_called_once_with(0.0)
+        _, kw = pipe.call_args
+        self.assertIn("ip_adapter_image_embeds", kw)
+
+    def test_face_images_without_loaded_adapter_raises(self):
+        import PIL.Image
+
+        pipe = _sd_pipe()
+        with self.assertRaises(ValueError):
+            gen.generate_image("portrait", "blurry", pipe, face_images=PIL.Image.new("RGB", (32, 32)))
+
 
 if __name__ == "__main__":
     unittest.main()

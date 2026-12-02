@@ -11,8 +11,9 @@ the conveniences of the AUTOMATIC1111 (A1111) WebUI:
   `org/repo/file.safetensors` subpaths), local diffusers folders, direct URLs, or single `.safetensors` / `.ckpt`
   checkpoints (e.g. from Civitai).
 - **Add-ons**: custom VAE, single or multiple LoRA weights (with adjustable `lora_scale`), single or multiple
-  textual inversion embeddings (including multi-vector and dual-encoder SDXL embeddings), custom text encoder/tokenizer.
-- **CLIP skip** for SD 1.x models, and **reproducible seeds**.
+  textual inversion embeddings (including multi-vector and dual-encoder SDXL embeddings), custom text encoder/tokenizer,
+  and **face-reference IP-Adapters** (`plus-face`, `faceid`, `faceid-portrait`, `faceid-plusv2`) from 1 or multiple reference photos.
+- **CLIP skip** for SD 1.x models, **Apple Silicon (`mps`) / CUDA (`device="auto"`)**, and **reproducible seeds**.
 
 ## Installation
 
@@ -101,6 +102,48 @@ generator = SDImageGenerator(
 result = generator.generate_images(
     positive_prompt="a cozy cabin in a snowy forest",
     negative_prompt="ng_deepnegative_v1_75t, badhandv4, blurry",  # registered by filename stem
+)
+```
+
+### Photorealistic portraits from 1 or multiple reference face photos
+
+Pass `face_adapter` when initializing `SDImageGenerator` and supply one or more reference photos via
+`face_images` while keeping full A1111/Compel text-prompt control:
+
+- `"plus-face"` (`h94/IP-Adapter`, Apache-2.0): works out of the box with no extra dependencies.
+- `"faceid"`, `"faceid-portrait"`, `"faceid-plusv2"` (`h94/IP-Adapter-FaceID`): uses 512-D InsightFace
+  ArcFace identity embeddings (install `pip install -e ".[face]"`). Multiple reference photos of the
+  same person are automatically pooled (`combine="mean"` L2-normalized centroid, or `combine="stack"`
+  for `faceid-portrait`).
+
+```python
+from tinysd import SDImageGenerator
+
+generator = SDImageGenerator(
+    base_model_id="RunDiffusion/Juggernaut-XL-v9",
+    scheduler_name="DPM++ 2M Karras",
+    device="auto",               # uses CUDA, Apple Silicon MPS, or CPU
+    face_adapter="plus-face",    # or "faceid" / "faceid-portrait" / "faceid-plusv2"
+    face_scale=0.65,
+)
+
+# Pre-extract once if generating multiple scenes for the same person:
+person_face = generator.prepare_face(["refs/girl_front.jpg", "refs/girl_side.jpg"])
+
+result = generator.generate_images(
+    positive_prompt=(
+        "RAW photo, 1girl, young East Asian woman, sitting in a sunlit Tokyo cafe, "
+        "(natural skin texture:1.2), soft bokeh, 85mm f/1.4"
+    ),
+    negative_prompt="(worst quality, low quality, plastic skin, cgi:1.3), blurry",
+    face_images=person_face,     # accepts a path, PIL image, list of photos, or PreparedFaceConditioning
+    face_scale=0.65,
+    height=1024,
+    width=832,
+    steps=30,
+    guidance_scale=5.5,
+    seed=42,
+    nbimages=2,
 )
 ```
 

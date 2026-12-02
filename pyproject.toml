@@ -20,10 +20,16 @@ dependencies = [
     "accelerate",
     "peft",
     "Pillow",
+    "torchao>=0.16.0"
 ]
 
 [project.optional-dependencies]
 test = ["pytest"]
+face = [
+    "insightface",
+    "onnxruntime",
+    "opencv-python",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
