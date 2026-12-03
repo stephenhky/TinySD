@@ -17,12 +17,15 @@ the conveniences of the AUTOMATIC1111 (A1111) WebUI:
 
 ## Installation
 
-Requires Python ≥ 3.9. A CUDA GPU is strongly recommended; TinySD falls back to CPU (float32) otherwise.
+Requires Python ≥ 3.9. A CUDA GPU or Apple Silicon (`device="auto"` / `device="mps"`) is recommended; TinySD falls back to CPU (`float32`) otherwise.
 
 ```bash
 git clone <this-repo> TinySD
 cd TinySD
 pip install -e .
+
+# Optional: InsightFace + ONNX Runtime + OpenCV for FaceID adapters & automatic face cropping
+pip install -e ".[face]"
 ```
 
 If you need a specific CUDA build of PyTorch, install it first (see [pytorch.org](https://pytorch.org)).
@@ -147,6 +150,11 @@ result = generator.generate_images(
 )
 ```
 
+**Reference photo tips:**
+- **3–5 clear photos** of the same person (front + slight three-quarter angles, even lighting, no sunglasses/masks or heavy beauty filters) produce the cleanest identity vector.
+- If using `"plus-face"` **without** `.[face]` installed, pre-crop reference images to head-and-shoulders (~1:1) so clothing/backgrounds do not bleed into the prompt.
+- Tune `face_scale` around `0.55–0.75` (lower for freer expressions/poses, higher for stricter facial likeness).
+
 ### Lower-level API
 
 If you want to manage the pipeline yourself, for example to change the scheduler between runs or generate
@@ -208,8 +216,9 @@ src/tinysd/
 ├── __init__.py     # public API
 ├── prompt.py       # A1111 -> Compel prompt conversion
 ├── schedulers.py   # SCHEDULERS registry and set_scheduler()
-├── pipeline.py     # get_stable_diffusion_pipeline(): model, VAE, LoRA, embeddings
-├── generation.py   # generate_image(): Compel encoding + inference
+├── face.py         # face IP-Adapter presets & multi-photo conditioning
+├── pipeline.py     # get_stable_diffusion_pipeline(): model, VAE, LoRA, embeddings, face adapters
+├── generation.py   # generate_image(): Compel encoding + face/text inference
 ├── generator.py    # SDImageGenerator high-level class
 ├── schemas.py      # StableDiffusionOutput dataclass
 ├── utils.py        # internal helpers
