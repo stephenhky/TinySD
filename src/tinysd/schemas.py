@@ -22,6 +22,9 @@ class StableDiffusionOutput:
         guidance_scale: Classifier-free guidance scale.
         seed: Base random seed, or ``None`` for non-deterministic generation.
         images: The generated PIL images.
+        face_adapter_name: Name/file of the face IP-Adapter used, or ``None``.
+        face_image_names: Comma-separated reference face photo names, or ``None``.
+        face_scale: Effective face IP-Adapter scale used, or ``None``.
     """
 
     base_model_id: str
@@ -35,3 +38,7 @@ class StableDiffusionOutput:
     guidance_scale: float
     seed: Optional[int]
     images: list[PIL.Image.Image] = field(default_factory=list)
+    face_adapter_name: Optional[str] = None
+    face_image_names: Optional[str] = None
+    face_scale: Optional[float] = None
+    face_name: Optional[str] = None    # for user to enter information about the given face for record

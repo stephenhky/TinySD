@@ -15,10 +15,16 @@ from diffusers import (
 from huggingface_hub import hf_hub_download, list_repo_files
 from safetensors import safe_open
 from safetensors.torch import load_file
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoModel, AutoTokenizer, CLIPVisionModelWithProjection
 
+from .face import FaceAdapterSpec, resolve_face_adapter_spec
 from .schedulers import set_scheduler
-from .utils import _ensure_text_model_attr, _is_sdxl_pipeline
+from .utils import (
+    _empty_device_cache,
+    _ensure_text_model_attr,
+    _is_sdxl_pipeline,
+    _offload_modules_to_cpu,
+)
 
 #: Deprecated model IDs mapped to their current Hugging Face Hub location.
 MODEL_ID_ALIASES = {
@@ -157,10 +163,18 @@ def _from_pretrained_with_variant_fallback(
     dtype: torch.dtype,
     variant: Optional[str],
     extra_kwargs: dict,
+    prefer_fp16_variant: bool = False,
 ):
-    """Call ``cls.from_pretrained`` and automatically retry with ``variant='fp16'`` if needed."""
+    """Call ``cls.from_pretrained`` with automatic ``variant='fp16'`` fallback (or fp16-first)."""
     if variant is not None:
         return cls.from_pretrained(model_id, torch_dtype=dtype, variant=variant, **extra_kwargs)
+    if prefer_fp16_variant and dtype == torch.float16:
+        try:
+            return cls.from_pretrained(model_id, torch_dtype=dtype, variant="fp16", **extra_kwargs)
+        except (OSError, ValueError) as exc:
+            if _is_missing_variant_error(exc):
+                return cls.from_pretrained(model_id, torch_dtype=dtype, **extra_kwargs)
+            raise
     try:
         return cls.from_pretrained(model_id, torch_dtype=dtype, **extra_kwargs)
     except (OSError, ValueError) as exc:
@@ -169,12 +183,38 @@ def _from_pretrained_with_variant_fallback(
         raise
 
 
+def _resolve_device_and_dtype(
+    cuda: bool = True,
+    device: Optional[str] = None,
+) -> Tuple[str, torch.dtype]:
+    """Resolve target execution device (``cuda`` / ``mps`` / ``cpu``) and model dtype."""
+    if device is not None:
+        dev = device.strip().lower()
+        if dev == "auto":
+            if torch.cuda.is_available():
+                target = "cuda"
+            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                target = "mps"
+            else:
+                target = "cpu"
+        elif dev in ("cuda", "mps", "cpu"):
+            target = dev
+        else:
+            raise ValueError(f"Unknown device {device!r}. Choose 'auto', 'cuda', 'mps', or 'cpu'.")
+        dtype = torch.float16 if target in ("cuda", "mps") else torch.float32
+        return target, dtype
+
+    use_cuda = bool(cuda and torch.cuda.is_available())
+    return ("cuda", torch.float16) if use_cuda else ("cpu", torch.float32)
+
+
 def _load_vae(
     pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
     vae_input_path: Optional[Union[PathLike, str]],
     dtype: torch.dtype,
-    use_cuda: bool,
+    target_device: str,
     variant: Optional[str] = None,
+    low_memory: bool = False,
 ) -> bool:
     """Load an optional custom VAE into ``pipe``. Returns ``True`` if a custom VAE was loaded."""
     if vae_input_path is None:
@@ -189,10 +229,11 @@ def _load_vae(
         vae_path_str.startswith(("http://", "https://"))
         and vae_path_str.split("?", 1)[0].lower().endswith(_WEIGHT_FILE_EXTS)
     )
+    vae_extra = {"low_cpu_mem_usage": True} if low_memory else {}
 
     if is_single_vae:
         try:
-            pipe.vae = AutoencoderKL.from_single_file(vae_path_str, torch_dtype=dtype)
+            pipe.vae = AutoencoderKL.from_single_file(vae_path_str, torch_dtype=dtype, **vae_extra)
         except Exception:
             if not os.path.isfile(vae_path_str):
                 raise
@@ -204,11 +245,16 @@ def _load_vae(
             pipe.vae.load_state_dict(vae_weights, strict=False)
     else:
         pipe.vae = _from_pretrained_with_variant_fallback(
-            AutoencoderKL, vae_path_str, dtype, variant, {}
+            AutoencoderKL,
+            vae_path_str,
+            dtype,
+            variant,
+            vae_extra,
+            prefer_fp16_variant=low_memory,
         )
 
-    if use_cuda:
-        pipe.vae = pipe.vae.to("cuda", dtype=dtype)
+    if target_device != "cpu":
+        pipe.vae = pipe.vae.to(target_device, dtype=dtype)
     return True
 
 
@@ -268,14 +314,27 @@ def _load_loras(
     pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
     lora_weights_path: Optional[Union[PathLike, str, Sequence[Union[PathLike, str]]]],
     lora_scale: Optional[Union[float, Sequence[float]]] = None,
+    preloaded_adapters: Optional[Sequence[Tuple[str, float]]] = None,
 ) -> None:
     """Load one or more LoRA adapters and configure optional adapter scaling."""
+    base_names = [name for name, _ in (preloaded_adapters or ())]
+    base_weights = [float(weight) for _, weight in (preloaded_adapters or ())]
+
     if lora_weights_path is None:
+        if base_names:
+            pipe.set_adapters(base_names, adapter_weights=base_weights)
         return
 
-    if isinstance(lora_weights_path, (list, tuple)):
-        items = [p for p in lora_weights_path if p is not None and str(p).strip()]
+    if isinstance(lora_weights_path, (list, tuple)) or base_names:
+        raw_seq = (
+            lora_weights_path
+            if isinstance(lora_weights_path, (list, tuple))
+            else [lora_weights_path]
+        )
+        items = [p for p in raw_seq if p is not None and str(p).strip()]
         if not items:
+            if base_names:
+                pipe.set_adapters(base_names, adapter_weights=base_weights)
             return
         adapter_names: List[str] = []
         for idx, item in enumerate(items):
@@ -283,6 +342,8 @@ def _load_loras(
             if _load_single_lora(pipe, item, adapter_name=name):
                 adapter_names.append(name)
         if not adapter_names:
+            if base_names:
+                pipe.set_adapters(base_names, adapter_weights=base_weights)
             return
         if isinstance(lora_scale, (list, tuple)):
             if len(lora_scale) != len(adapter_names):
@@ -294,7 +355,7 @@ def _load_loras(
             weights = [float(lora_scale)] * len(adapter_names)
         else:
             weights = [1.0] * len(adapter_names)
-        pipe.set_adapters(adapter_names, adapter_weights=weights)
+        pipe.set_adapters(base_names + adapter_names, adapter_weights=base_weights + weights)
     else:
         loaded = _load_single_lora(pipe, lora_weights_path)
         if loaded and lora_scale is not None:
@@ -304,6 +365,94 @@ def _load_loras(
                 pipe._tinysd_lora_scale = float(lora_scale[0])
             else:
                 pipe._tinysd_lora_scale = float(lora_scale)
+
+
+def _load_face_adapter(
+    pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
+    face_adapter: Optional[Union[str, PathLike, FaceAdapterSpec]],
+    is_sdxl: bool,
+    dtype: torch.dtype,
+    target_device: str,
+    face_scale: float = 0.6,
+    face_lora_scale: float = 1.0,
+    face_image_encoder_path: Optional[Union[PathLike, str]] = None,
+    low_memory: bool = False,
+) -> List[Tuple[str, float]]:
+    """Load an optional IP-Adapter / FaceID model into ``pipe``.
+
+    Returns any PEFT FaceID LoRA ``(adapter_name, weight)`` pairs registered so
+    subsequent user LoRA loading keeps both active simultaneously.
+    """
+    if face_adapter is None:
+        return []
+    if isinstance(face_adapter, (str, PathLike)) and not str(face_adapter).strip():
+        return []
+
+    spec = resolve_face_adapter_spec(
+        face_adapter,
+        is_sdxl=is_sdxl,
+        image_encoder_path=face_image_encoder_path,
+    )
+
+    if spec.image_encoder_repo is not None:
+        enc_kwargs = {}
+        if spec.image_encoder_subfolder:
+            enc_kwargs["subfolder"] = spec.image_encoder_subfolder
+        if low_memory:
+            enc_kwargs["low_cpu_mem_usage"] = True
+        image_encoder = _from_pretrained_with_variant_fallback(
+            CLIPVisionModelWithProjection,
+            spec.image_encoder_repo,
+            dtype,
+            variant=None,
+            extra_kwargs=enc_kwargs,
+            prefer_fp16_variant=low_memory,
+        )
+        # In low_memory mode, keep image_encoder on CPU; face.py hops it briefly when encoding faces.
+        if target_device != "cpu" and not low_memory:
+            image_encoder = image_encoder.to(target_device)
+        pipe.register_modules(image_encoder=image_encoder)
+
+    ip_kwargs = {"low_cpu_mem_usage": True} if low_memory else {}
+    pipe.load_ip_adapter(
+        spec.repo_id,
+        subfolder=spec.subfolder,
+        weight_name=spec.weight_name,
+        image_encoder_folder=None,
+        **ip_kwargs,
+    )
+    if low_memory:
+        _empty_device_cache(target_device)
+    pipe.set_ip_adapter_scale(float(face_scale))
+
+    if spec.shortcut:
+        unet = getattr(pipe, "unet", None)
+        proj_container = getattr(unet, "encoder_hid_proj", None)
+        proj_layers = getattr(proj_container, "image_projection_layers", None)
+        if isinstance(proj_layers, (list, tuple, torch.nn.ModuleList)) and len(proj_layers) > 0:
+            proj_layers[0].shortcut = True
+            proj_layers[0].shortcut_scale = 1.0
+
+    unet = getattr(pipe, "unet", None)
+    peft_cfg = getattr(unet, "peft_config", None)
+    faceid_names = (
+        sorted(k for k in peft_cfg.keys() if str(k).startswith("faceid_"))
+        if isinstance(peft_cfg, dict)
+        else []
+    )
+    if not faceid_names and spec.lora_repo_id and spec.lora_weight_name:
+        pipe.load_lora_weights(
+            spec.lora_repo_id,
+            weight_name=spec.lora_weight_name,
+            adapter_name="faceid_0",
+        )
+        faceid_names = ["faceid_0"]
+
+    pipe._tinysd_face_adapter_spec = spec
+    pipe._tinysd_face_adapter_mode = spec.mode
+    pipe._tinysd_face_default_combine = spec.default_combine
+    pipe._tinysd_face_scale = float(face_scale)
+    return [(name, float(face_lora_scale)) for name in faceid_names]
 
 
 def _infer_embedding_token(path_str: str) -> Optional[str]:
@@ -441,6 +590,12 @@ def get_stable_diffusion_pipeline(
         is_sdxl: Optional[bool] = None,
         text_inversion_token: Optional[Union[str, Sequence[str]]] = None,
         lora_scale: Optional[Union[float, Sequence[float]]] = None,
+        device: Optional[Literal["auto", "cuda", "mps", "cpu"]] = None,
+        face_adapter: Optional[Union[str, PathLike, FaceAdapterSpec]] = None,
+        face_scale: float = 0.6,
+        face_lora_scale: float = 1.0,
+        face_image_encoder_path: Optional[Union[PathLike, str]] = None,
+        low_memory: bool = False,
 ) -> Union[StableDiffusionPipeline, StableDiffusionXLPipeline]:
     """Load a Stable Diffusion (1.x) or SDXL pipeline and apply optional add-ons.
 
@@ -459,7 +614,8 @@ def get_stable_diffusion_pipeline(
             ``None`` or an empty string skips LoRA loading.
         vae_input_path: Path to a single-file VAE, or a diffusers VAE directory/repo ID.
             ``None`` or an empty string keeps the built-in VAE.
-        cuda: Use CUDA with float16 if available; otherwise CPU with float32.
+        cuda: Use CUDA with float16 if available; otherwise CPU with float32 (when
+            ``device`` is ``None``).
         text_encoder_id: Optional custom text encoder ID. Must be given together
             with ``tokenizer_id``.
         tokenizer_id: Optional custom tokenizer ID. Must be given together with
@@ -475,6 +631,20 @@ def get_stable_diffusion_pipeline(
         is_sdxl: Optional explicit override for SDXL (``True``) vs. SD 1.x (``False``).
         text_inversion_token: Optional custom trigger token(s) overriding filename stems.
         lora_scale: Optional weight scale (float or per-LoRA list of floats) for LoRAs.
+        device: Explicit execution device override: ``"auto"`` (prefers CUDA, then Apple
+            Silicon ``"mps"``, then ``"cpu"``), ``"cuda"``, ``"mps"``, or ``"cpu"``.
+            When ``None``, legacy ``cuda`` flag behavior is used.
+        face_adapter: Optional face-conditioning IP-Adapter preset (``"plus-face"``,
+            ``"faceid"``, ``"faceid-portrait"``, ``"faceid-plusv2"``), local file path,
+            Hub file subpath, or :class:`tinysd.face.FaceAdapterSpec`.
+        face_scale: Default IP-Adapter conditioning strength for face likeness (``0.0``–``1.0+``).
+        face_lora_scale: Weight scale for any companion FaceID LoRA adapter.
+        face_image_encoder_path: Optional custom CLIP vision encoder path/repo override
+            for CLIP/FaceID-Plus adapters.
+        low_memory: Optimize CPU RAM and GPU VRAM for constrained environments such as
+            Google Colab T4/L4 (prefers ``variant="fp16"`` and ``low_cpu_mem_usage=True``,
+            enables VAE slicing/tiling, runs InsightFace on CPU with immediate eviction,
+            and offloads text/image encoders to CPU except during their brief encoding pass).
 
     Returns:
         The configured :class:`StableDiffusionPipeline` or
@@ -492,8 +662,7 @@ def get_stable_diffusion_pipeline(
         resolved_model_id = MODEL_ID_ALIASES[resolved_model_id]
     resolved_model_id = _resolve_hub_file_subpath(resolved_model_id)
 
-    use_cuda = bool(cuda and torch.cuda.is_available())
-    dtype = torch.float16 if use_cuda else torch.float32
+    target_device, dtype = _resolve_device_and_dtype(cuda=cuda, device=device)
 
     xl_flag = is_sdxl if is_sdxl is not None else _detect_is_sdxl(resolved_model_id)
     loaded_xl = xl_flag
@@ -502,9 +671,12 @@ def get_stable_diffusion_pipeline(
     extra_kwargs = {}
     if not xl_flag:
         extra_kwargs["safety_checker"] = None  # Disable for freedom
+    if low_memory:
+        extra_kwargs["low_cpu_mem_usage"] = True
 
     if text_encoder_id is not None and tokenizer_id is not None:
-        text_encoder = AutoModel.from_pretrained(text_encoder_id, torch_dtype=dtype)
+        enc_extra = {"low_cpu_mem_usage": True} if low_memory else {}
+        text_encoder = AutoModel.from_pretrained(text_encoder_id, torch_dtype=dtype, **enc_extra)
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_id)
         extra_kwargs["text_encoder"] = text_encoder
         extra_kwargs["tokenizer"] = tokenizer
@@ -520,14 +692,24 @@ def get_stable_diffusion_pipeline(
     else:
         try:
             pipe = _from_pretrained_with_variant_fallback(
-                pipeline_cls, resolved_model_id, dtype, variant, extra_kwargs
+                pipeline_cls,
+                resolved_model_id,
+                dtype,
+                variant,
+                extra_kwargs,
+                prefer_fp16_variant=low_memory,
             )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             if is_sdxl is None and pipeline_cls is StableDiffusionPipeline and _is_sdxl_mismatch_error(exc):
                 loaded_xl = True
                 xl_kwargs = {k: v for k, v in extra_kwargs.items() if k != "safety_checker"}
                 pipe = _from_pretrained_with_variant_fallback(
-                    StableDiffusionXLPipeline, resolved_model_id, dtype, variant, xl_kwargs
+                    StableDiffusionXLPipeline,
+                    resolved_model_id,
+                    dtype,
+                    variant,
+                    xl_kwargs,
+                    prefer_fp16_variant=low_memory,
                 )
             elif (
                 isinstance(exc, OSError)
@@ -550,27 +732,58 @@ def get_stable_diffusion_pipeline(
             else:
                 raise
 
-    if use_cuda:
-        pipe = pipe.to("cuda")
+    if target_device != "cpu":
+        pipe = pipe.to(target_device)
+    if low_memory:
+        _empty_device_cache(target_device)
 
     set_scheduler(pipe, scheduler_name)
 
-    custom_vae_loaded = _load_vae(pipe, vae_input_path, dtype, use_cuda, variant=variant)
+    custom_vae_loaded = _load_vae(
+        pipe,
+        vae_input_path,
+        dtype,
+        target_device,
+        variant=variant,
+        low_memory=low_memory,
+    )
     if (
         not custom_vae_loaded
-        and use_cuda
+        and target_device != "cpu"
         and loaded_xl
         and hasattr(getattr(pipe, "vae", None), "register_to_config")
     ):
         pipe.vae.register_to_config(force_upcast=True)
 
-    _load_loras(pipe, lora_weights_path, lora_scale=lora_scale)
+    if low_memory:
+        if callable(getattr(pipe, "enable_vae_slicing", None)):
+            pipe.enable_vae_slicing()
+        if callable(getattr(pipe, "enable_vae_tiling", None)):
+            pipe.enable_vae_tiling()
+
+    faceid_adapters = _load_face_adapter(
+        pipe,
+        face_adapter,
+        is_sdxl=loaded_xl,
+        dtype=dtype,
+        target_device=target_device,
+        face_scale=face_scale,
+        face_lora_scale=face_lora_scale,
+        face_image_encoder_path=face_image_encoder_path,
+        low_memory=low_memory,
+    )
+    _load_loras(pipe, lora_weights_path, lora_scale=lora_scale, preloaded_adapters=faceid_adapters)
     _load_textual_inversions(
         pipe,
         text_inversion_embedding_path,
         embedding_token=text_inversion_token,
     )
 
+    if low_memory and target_device != "cpu":
+        _offload_modules_to_cpu(pipe, ("text_encoder", "text_encoder_2", "image_encoder"))
+        _empty_device_cache(target_device)
+
+    pipe._tinysd_low_memory = bool(low_memory)
     _ensure_text_model_attr(getattr(pipe, "text_encoder", None))
     _ensure_text_model_attr(getattr(pipe, "text_encoder_2", None))
     return pipe

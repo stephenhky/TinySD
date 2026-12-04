@@ -82,6 +82,72 @@ class TestSDImageGenerator(unittest.TestCase):
         self.assertEqual(out.images, ["img-seed-None", "img-seed-None"])
         self.assertIsNone(out.seed)
 
+    def test_face_adapter_and_multi_image_caching(self):
+        import PIL.Image
+
+        pipe = self.get_pipe.return_value
+        pipe._tinysd_face_adapter_mode = "clip"
+        pipe._tinysd_face_default_combine = "mean"
+
+        g = gmod.SDImageGenerator(
+            "RunDiffusion/Juggernaut-XL-v9",
+            None,
+            None,
+            device="auto",
+            face_adapter="plus-face",
+            face_scale=0.65,
+        )
+        _, init_kw = self.get_pipe.call_args
+        self.assertEqual(init_kw["device"], "auto")
+        self.assertEqual(init_kw["face_adapter"], "plus-face")
+        self.assertEqual(init_kw["face_scale"], 0.65)
+
+        refs = [PIL.Image.new("RGB", (64, 64)), PIL.Image.new("RGB", (64, 64))]
+        with mock.patch.object(g, "prepare_face", wraps=g.prepare_face) as spy_prep:
+            out = g.generate_images(
+                "1girl, cafe",
+                "blurry",
+                seed=10,
+                nbimages=3,
+                face_images=refs,
+                face_scale=0.7,
+                crop_face=False,
+            )
+            spy_prep.assert_called_once()
+
+        self.assertEqual(out.face_adapter_name, "plus-face")
+        self.assertEqual(out.face_image_names, "pil_image_0, pil_image_1")
+        self.assertEqual(out.face_scale, 0.7)
+        self.assertEqual(self.gen_image.call_count, 3)
+
+    def test_low_memory_forwarded_and_prepares_face_for_single_image(self):
+        import PIL.Image
+
+        pipe = self.get_pipe.return_value
+        pipe._tinysd_face_adapter_mode = "clip"
+        pipe._tinysd_face_default_combine = "mean"
+
+        g = gmod.SDImageGenerator(
+            "RunDiffusion/Juggernaut-XL-v9",
+            None,
+            None,
+            face_adapter="plus-face",
+            low_memory=True,
+        )
+        _, init_kw = self.get_pipe.call_args
+        self.assertTrue(init_kw["low_memory"])
+
+        with mock.patch.object(g, "prepare_face", wraps=g.prepare_face) as spy_prep:
+            g.generate_images(
+                "1girl",
+                "blurry",
+                nbimages=1,
+                face_images=PIL.Image.new("RGB", (64, 64)),
+                crop_face=False,
+            )
+            spy_prep.assert_called_once()
+        self.assertTrue(self.gen_image.call_args.kwargs["low_memory"])
+
 
 class TestPublicApi(unittest.TestCase):
     def test_package_exports(self):

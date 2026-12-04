@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tinysd"
-version = "0.0.2"
+version = "0.0.3"
 description = "A small wrapper around diffusers for Stable Diffusion 1.x and SDXL with A1111-style prompts."
 readme = "README.md"
 license = "MIT"
@@ -20,10 +20,16 @@ dependencies = [
     "accelerate",
     "peft",
     "Pillow",
+    "torchao>=0.16.0"
 ]
 
 [project.optional-dependencies]
 test = ["pytest"]
+face = [
+    "insightface",
+    "onnxruntime",
+    "opencv-python",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
