@@ -452,6 +452,58 @@ class TestGetStableDiffusionPipeline(unittest.TestCase):
         )
         self.assertTrue(pipe._tinysd_low_memory)
 
+    def test_tpu_device_uses_bfloat16_skips_sdxl_force_upcast_and_syncs(self):
+        xla_dev = torch.device("xla:0")
+        moved = self.xl_pipe.to.return_value
+        with mock.patch.object(pl, "_get_xla_device", return_value=xla_dev) as mock_get_xla, \
+             mock.patch.object(pl, "_xla_sync") as mock_sync:
+            pipe = pl.get_stable_diffusion_pipeline(
+                "stabilityai/stable-diffusion-xl-base-1.0",
+                None,
+                None,
+                device="tpu",
+            )
+        mock_get_xla.assert_called_once_with("tpu")
+        self.m["xl_cls"].from_pretrained.assert_called_once_with(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            torch_dtype=torch.bfloat16,
+        )
+        self.xl_pipe.to.assert_called_once_with(xla_dev)
+        moved.vae.register_to_config.assert_not_called()
+        mock_sync.assert_called_once_with()
+        self.assertIs(pipe, moved)
+
+    def test_auto_device_selects_tpu_when_cuda_and_mps_unavailable(self):
+        xla_dev = torch.device("xla:0")
+        moved = self.sd_pipe.to.return_value
+        with mock.patch.object(torch.backends.mps, "is_available", return_value=False), \
+             mock.patch.object(pl, "_is_tpu_available", return_value=True), \
+             mock.patch.object(pl, "_get_xla_device", return_value=xla_dev), \
+             mock.patch.object(pl, "_xla_sync"):
+            pipe = pl.get_stable_diffusion_pipeline("some/sd-model", None, None, device="auto")
+        _, kwargs = self.m["sd_cls"].from_pretrained.call_args
+        self.assertEqual(kwargs["torch_dtype"], torch.bfloat16)
+        self.sd_pipe.to.assert_called_once_with(xla_dev)
+        self.assertIs(pipe, moved)
+
+    def test_tpu_low_memory_prefers_fp16_variant_and_casts_to_bfloat16(self):
+        xla_dev = torch.device("xla:0")
+        with mock.patch.object(pl, "_get_xla_device", return_value=xla_dev), \
+             mock.patch.object(pl, "_xla_sync"):
+            pl.get_stable_diffusion_pipeline(
+                "stabilityai/stable-diffusion-xl-base-1.0",
+                None,
+                None,
+                device="xla",
+                low_memory=True,
+            )
+        self.m["xl_cls"].from_pretrained.assert_called_once_with(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            torch_dtype=torch.bfloat16,
+            variant="fp16",
+            low_cpu_mem_usage=True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

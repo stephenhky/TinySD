@@ -20,9 +20,17 @@ from .prompt import convert_a1111_to_compel
 from .utils import (
     _empty_device_cache,
     _ensure_text_model_attr,
+    _inference_context,
     _is_sdxl_pipeline,
     _temporary_modules_on_device,
+    _xla_sync,
 )
+
+
+def _xla_step_end_callback(pipe, step: int, timestep, callback_kwargs: dict) -> dict:
+    """Flush pending lazy XLA operations at the end of each denoising step."""
+    _xla_sync()
+    return callback_kwargs
 
 
 def _get_multivector_token_map(tokenizer) -> Dict[str, str]:
@@ -203,6 +211,8 @@ def generate_image(
     extra_call_kwargs = {}
     if effective_lora_scale is not None:
         extra_call_kwargs["cross_attention_kwargs"] = {"scale": float(effective_lora_scale)}
+    if exec_device.type == "xla":
+        extra_call_kwargs["callback_on_step_end"] = _xla_step_end_callback
 
     adapter_mode = _infer_pipe_face_mode(stable_diffusion_pipeline)
     if face_images is not None:
@@ -282,7 +292,7 @@ def generate_image(
                     requires_pooled=[False, True],
                     truncate_long_prompts=False,
                 )
-                with torch.inference_mode() if effective_low_memory else torch.no_grad():
+                with _inference_context(effective_low_memory, exec_device):
                     positive_prompt_embeds, positive_pooled = compel(positive_prompt)
                     negative_prompt_embeds, negative_pooled = compel(negative_prompt)
                     [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
@@ -297,6 +307,8 @@ def generate_image(
                             positive_pooled = positive_pooled.to(exec_device)
                         if isinstance(negative_pooled, torch.Tensor):
                             negative_pooled = negative_pooled.to(exec_device)
+                    if exec_device.type == "xla":
+                        _xla_sync()
 
             sd_output = stable_diffusion_pipeline(
                 prompt_embeds=positive_prompt_embeds,
@@ -329,7 +341,7 @@ def generate_image(
                     returned_embeddings_type=emb_type,
                     truncate_long_prompts=False,
                 )
-                with torch.inference_mode() if effective_low_memory else torch.no_grad():
+                with _inference_context(effective_low_memory, exec_device):
                     positive_prompt_embeds = compel(positive_prompt)
                     negative_prompt_embeds = compel(negative_prompt)
                     [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
@@ -340,6 +352,8 @@ def generate_image(
                             positive_prompt_embeds = positive_prompt_embeds.to(exec_device)
                         if isinstance(negative_prompt_embeds, torch.Tensor):
                             negative_prompt_embeds = negative_prompt_embeds.to(exec_device)
+                    if exec_device.type == "xla":
+                        _xla_sync()
 
             sd_output = stable_diffusion_pipeline(
                 prompt_embeds=positive_prompt_embeds,

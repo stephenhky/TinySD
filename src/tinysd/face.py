@@ -13,7 +13,7 @@ import PIL.ImageOps
 import torch
 import torch.nn.functional as F
 
-from .utils import _empty_device_cache, _temporary_modules_on_device
+from .utils import _empty_device_cache, _inference_context, _temporary_modules_on_device
 
 FaceAdapterMode = Literal["clip", "faceid", "faceid_plus"]
 FaceCombineStrategy = Literal["mean", "stack"]
@@ -679,7 +679,7 @@ def _encode_clip_faces_cached(
     with _temporary_modules_on_device(
         pipe, ("image_encoder",), device, enabled=(low_memory or enc_on_cpu)
     ):
-        with torch.inference_mode():
+        with _inference_context(True, device):
             clip_pos, clip_neg = pipe.encode_image(faces, device, 1, output_hidden_state)
             if low_memory and isinstance(clip_pos, torch.Tensor):
                 clip_pos = clip_pos.detach().cpu()
