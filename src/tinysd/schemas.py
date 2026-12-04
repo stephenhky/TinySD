@@ -41,3 +41,4 @@ class StableDiffusionOutput:
     face_adapter_name: Optional[str] = None
     face_image_names: Optional[str] = None
     face_scale: Optional[float] = None
+    face_name: Optional[str] = None    # for user to enter information about the given face for record
