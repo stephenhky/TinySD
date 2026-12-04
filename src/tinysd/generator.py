@@ -48,6 +48,7 @@ class SDImageGenerator:
             face_scale: float = 0.6,
             face_lora_scale: float = 1.0,
             face_image_encoder_path: Optional[Union[PathLike, str]] = None,
+            low_memory: bool = False,
     ):
         """Build the underlying pipeline.
 
@@ -73,6 +74,8 @@ class SDImageGenerator:
             face_scale: Default IP-Adapter face conditioning strength.
             face_lora_scale: Companion FaceID LoRA scale.
             face_image_encoder_path: Optional custom CLIP vision encoder path/repo.
+            low_memory: Optimize CPU RAM and GPU VRAM for constrained environments
+                such as Google Colab T4/L4.
 
         See :func:`tinysd.pipeline.get_stable_diffusion_pipeline` for details.
         """
@@ -122,6 +125,7 @@ class SDImageGenerator:
             normalized_face_adapter = None
 
         self._default_face_scale = float(face_scale)
+        self._low_memory = bool(low_memory)
 
         extra_pipe_kwargs = {}
         if device is not None:
@@ -132,6 +136,8 @@ class SDImageGenerator:
             extra_pipe_kwargs["face_lora_scale"] = float(face_lora_scale)
             if face_image_encoder_path is not None:
                 extra_pipe_kwargs["face_image_encoder_path"] = face_image_encoder_path
+        if self._low_memory:
+            extra_pipe_kwargs["low_memory"] = True
 
         self._pipe = get_stable_diffusion_pipeline(
             self._base_model_id,
@@ -154,6 +160,7 @@ class SDImageGenerator:
             face_images: FaceImagesInput,
             combine: Optional[FaceCombineStrategy] = None,
             crop_face: bool = True,
+            low_memory: Optional[bool] = None,
     ) -> PreparedFaceConditioning:
         """Pre-extract and pool face conditioning from 1 or multiple reference photos.
 
@@ -161,6 +168,7 @@ class SDImageGenerator:
             face_images: One photo or a sequence of photos of the target person.
             combine: Multi-photo FaceID pooling strategy (``"mean"`` or ``"stack"``).
             crop_face: Crop around detected faces in ``"clip"`` (``plus-face``) mode.
+            low_memory: Optional low-memory override (defaults to generator's ``low_memory``).
 
         Returns:
             A reusable :class:`tinysd.face.PreparedFaceConditioning` instance.
@@ -175,11 +183,13 @@ class SDImageGenerator:
         default_combine: FaceCombineStrategy = (
             default_combine_attr if default_combine_attr in ("mean", "stack") else "mean"
         )
+        effective_low_memory = self._low_memory if low_memory is None else bool(low_memory)
         return prepare_face_conditioning(
             face_images,
             mode=mode,
             combine=(combine if combine is not None else default_combine),
             crop_face=crop_face,
+            low_memory=effective_low_memory,
         )
 
     def generate_images(
@@ -199,6 +209,7 @@ class SDImageGenerator:
             face_combine: Optional[FaceCombineStrategy] = None,
             crop_face: bool = True,
             face_shortcut_scale: float = 1.0,
+            low_memory: Optional[bool] = None,
     ) -> StableDiffusionOutput:
         """Generate ``nbimages`` images, one pipeline call per image.
 
@@ -219,19 +230,26 @@ class SDImageGenerator:
             face_combine: Optional FaceID multi-photo pooling strategy (``"mean"`` or ``"stack"``).
             crop_face: Crop around detected faces in CLIP ``plus-face`` mode.
             face_shortcut_scale: Shortcut scale for ``faceid-plusv2`` adapters.
+            low_memory: Optional low-memory override for this generation call.
 
         Returns:
             A :class:`StableDiffusionOutput` with the images and generation settings.
         """
         face_names = format_face_source_names(face_images)
+        effective_low_mem = self._low_memory if low_memory is None else bool(low_memory)
         effective_face_input = face_images
-        if face_images is not None and nbimages > 1 and not isinstance(face_images, PreparedFaceConditioning):
+        if (
+            face_images is not None
+            and (nbimages > 1 or effective_low_mem)
+            and not isinstance(face_images, PreparedFaceConditioning)
+        ):
             mode = _infer_pipe_face_mode(self._pipe)
             if mode is not None:
                 effective_face_input = self.prepare_face(
                     face_images,
                     combine=face_combine,
                     crop_face=crop_face,
+                    low_memory=effective_low_mem,
                 )
 
         extra_gen_kwargs = {}
@@ -245,6 +263,10 @@ class SDImageGenerator:
                 extra_gen_kwargs["crop_face"] = crop_face
             if face_shortcut_scale != 1.0:
                 extra_gen_kwargs["face_shortcut_scale"] = face_shortcut_scale
+        if low_memory is not None:
+            extra_gen_kwargs["low_memory"] = bool(low_memory)
+        elif self._low_memory:
+            extra_gen_kwargs["low_memory"] = True
 
         images = [
             generate_image(

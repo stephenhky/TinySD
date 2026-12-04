@@ -1,6 +1,7 @@
 """Face-reference adapter specs and multi-photo face conditioning helpers."""
 
 from dataclasses import dataclass
+import gc
 import os
 from os import PathLike
 from pathlib import Path
@@ -11,6 +12,8 @@ import PIL.Image
 import PIL.ImageOps
 import torch
 import torch.nn.functional as F
+
+from .utils import _empty_device_cache, _temporary_modules_on_device
 
 FaceAdapterMode = Literal["clip", "faceid", "faceid_plus"]
 FaceCombineStrategy = Literal["mean", "stack"]
@@ -75,6 +78,8 @@ class PreparedFaceConditioning:
     cropped_faces: Optional[List[PIL.Image.Image]] = None
     id_embeds: Optional[torch.Tensor] = None
     combine: FaceCombineStrategy = "mean"
+    _cached_clip_pos: Optional[torch.Tensor] = None
+    _cached_clip_neg: Optional[torch.Tensor] = None
 
 
 #: Supported named presets mapped by ``(preset_name, is_sdxl)``.
@@ -310,8 +315,20 @@ def resolve_face_adapter_spec(
     )
 
 
+def _downscale_max_side(image: PIL.Image.Image, max_side: int) -> PIL.Image.Image:
+    """Downscale ``image`` preserving aspect ratio if ``max(width, height) > max_side``."""
+    w, h = image.size
+    longest = max(w, h)
+    if longest <= max_side:
+        return image
+    scale = float(max_side) / float(longest)
+    new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+    return image.resize(new_size, PIL.Image.Resampling.LANCZOS)
+
+
 def _normalize_face_image_list(
     face_images: Union[SingleFaceImageInput, Sequence[SingleFaceImageInput]],
+    max_side: int = 2048,
 ) -> Tuple[List[PIL.Image.Image], List[str]]:
     """Load one or more image paths or PIL images into upright RGB PIL images."""
     if isinstance(face_images, (str, PathLike, PIL.Image.Image)):
@@ -330,7 +347,7 @@ def _normalize_face_image_list(
         if item is None:
             continue
         if isinstance(item, PIL.Image.Image):
-            img = PIL.ImageOps.exif_transpose(item).convert("RGB")
+            img = _downscale_max_side(PIL.ImageOps.exif_transpose(item).convert("RGB"), max_side)
             pil_images.append(img)
             names.append(f"pil_image_{idx}")
         elif isinstance(item, (str, PathLike)):
@@ -339,7 +356,7 @@ def _normalize_face_image_list(
             if not path_str:
                 continue
             with PIL.Image.open(path_str) as opened:
-                img = PIL.ImageOps.exif_transpose(opened).convert("RGB")
+                img = _downscale_max_side(PIL.ImageOps.exif_transpose(opened).convert("RGB"), max_side)
             pil_images.append(img)
             names.append(os.path.basename(path_str))
         else:
@@ -351,9 +368,20 @@ def _normalize_face_image_list(
     return pil_images, names
 
 
-def _get_insightface_analyzer(model_name: str = "buffalo_l", det_size: Tuple[int, int] = (640, 640)):
+def clear_face_analyzer_cache() -> None:
+    """Release any cached InsightFace ``FaceAnalysis`` models from memory."""
+    _FACE_ANALYZER_CACHE.clear()
+    gc.collect()
+
+
+def _get_insightface_analyzer(
+    model_name: str = "buffalo_l",
+    det_size: Tuple[int, int] = (640, 640),
+    cpu_only: bool = False,
+):
     """Lazily initialize and cache an InsightFace ``FaceAnalysis`` instance."""
-    cache_key = f"{model_name}:{det_size[0]}x{det_size[1]}"
+    provider_tag = "cpu" if cpu_only else "auto"
+    cache_key = f"{model_name}:{det_size[0]}x{det_size[1]}:{provider_tag}"
     if cache_key in _FACE_ANALYZER_CACHE:
         return _FACE_ANALYZER_CACHE[cache_key]
 
@@ -366,14 +394,17 @@ def _get_insightface_analyzer(model_name: str = "buffalo_l", det_size: Tuple[int
             "(or `pip install -e '.[face]'`), or use `face_adapter='plus-face'` instead."
         ) from exc
 
-    providers = ["CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"]
-    try:
-        import onnxruntime as ort
-
-        available = set(ort.get_available_providers())
-        providers = [p for p in providers if p in available] or ["CPUExecutionProvider"]
-    except Exception:
+    if cpu_only:
         providers = ["CPUExecutionProvider"]
+    else:
+        providers = ["CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"]
+        try:
+            import onnxruntime as ort
+
+            available = set(ort.get_available_providers())
+            providers = [p for p in providers if p in available] or ["CPUExecutionProvider"]
+        except Exception:
+            providers = ["CPUExecutionProvider"]
 
     ctx_id = 0 if "CUDAExecutionProvider" in providers else -1
     app = FaceAnalysis(name=model_name, providers=providers)
@@ -449,6 +480,7 @@ def _extract_insightface_features(
     images: Sequence[PIL.Image.Image],
     names: Sequence[str],
     need_aligned_crops: bool = False,
+    low_memory: bool = False,
 ) -> Tuple[List[torch.Tensor], List[PIL.Image.Image]]:
     """Extract 512-D ArcFace embeddings (and optional 224x224 aligned crops) from 1..N photos."""
     try:
@@ -456,7 +488,7 @@ def _extract_insightface_features(
     except ImportError as exc:
         raise ImportError("numpy is required for FaceID embedding extraction.") from exc
 
-    app = _get_insightface_analyzer()
+    app = _get_insightface_analyzer(cpu_only=low_memory)
     norm_crop_fn = None
     if need_aligned_crops:
         from insightface.utils import face_align
@@ -467,39 +499,44 @@ def _extract_insightface_features(
     aligned_crops: List[PIL.Image.Image] = []
     missing: List[str] = []
 
-    for img, label in zip(images, names):
-        rgb = np.asarray(img)
-        bgr = rgb[:, :, ::-1].copy()
-        faces = app.get(bgr)
-        if not faces:
-            # Retry with border padding for tightly cropped close-up portraits.
-            h, w = bgr.shape[:2]
-            pad_y, pad_x = max(32, h // 4), max(32, w // 4)
-            padded = np.pad(bgr, ((pad_y, pad_y), (pad_x, pad_x), (0, 0)), mode="edge")
-            faces = app.get(padded)
-            bgr_for_crop = padded
-        else:
-            bgr_for_crop = bgr
-
-        if not faces:
-            missing.append(label)
-            continue
-
-        best_face = max(
-            faces,
-            key=lambda f: float((f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])),
-        )
-        emb = torch.as_tensor(best_face.normed_embedding, dtype=torch.float32).flatten()
-        emb = F.normalize(emb, p=2, dim=0)
-        embeddings.append(emb)
-
-        if need_aligned_crops:
-            if norm_crop_fn is not None and getattr(best_face, "kps", None) is not None:
-                aligned_bgr = norm_crop_fn(bgr_for_crop, landmark=best_face.kps, image_size=224)
-                aligned_rgb = aligned_bgr[:, :, ::-1]
-                aligned_crops.append(PIL.Image.fromarray(aligned_rgb))
+    try:
+        for img, label in zip(images, names):
+            rgb = np.asarray(img)
+            bgr = rgb[:, :, ::-1].copy()
+            faces = app.get(bgr)
+            if not faces:
+                # Retry with border padding for tightly cropped close-up portraits.
+                h, w = bgr.shape[:2]
+                pad_y, pad_x = max(32, h // 4), max(32, w // 4)
+                padded = np.pad(bgr, ((pad_y, pad_y), (pad_x, pad_x), (0, 0)), mode="edge")
+                faces = app.get(padded)
+                bgr_for_crop = padded
             else:
-                aligned_crops.append(img.resize((224, 224), PIL.Image.Resampling.BICUBIC))
+                bgr_for_crop = bgr
+
+            if not faces:
+                missing.append(label)
+                continue
+
+            best_face = max(
+                faces,
+                key=lambda f: float((f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])),
+            )
+            emb = torch.as_tensor(best_face.normed_embedding, dtype=torch.float32).flatten()
+            emb = F.normalize(emb, p=2, dim=0)
+            embeddings.append(emb)
+
+            if need_aligned_crops:
+                if norm_crop_fn is not None and getattr(best_face, "kps", None) is not None:
+                    aligned_bgr = norm_crop_fn(bgr_for_crop, landmark=best_face.kps, image_size=224)
+                    aligned_rgb = aligned_bgr[:, :, ::-1]
+                    aligned_crops.append(PIL.Image.fromarray(aligned_rgb))
+                else:
+                    aligned_crops.append(img.resize((224, 224), PIL.Image.Resampling.BICUBIC))
+    finally:
+        if low_memory:
+            del app
+            clear_face_analyzer_cache()
 
     if not embeddings:
         raise ValueError(
@@ -521,6 +558,7 @@ def prepare_face_conditioning(
     mode: FaceAdapterMode = "clip",
     combine: Optional[FaceCombineStrategy] = None,
     crop_face: bool = True,
+    low_memory: bool = False,
 ) -> PreparedFaceConditioning:
     """Prepare reusable face conditioning from 1 or multiple reference photos of a person.
 
@@ -540,6 +578,8 @@ def prepare_face_conditioning(
             ``"mean"``.
         crop_face: For ``mode="clip"``, crop around detected faces when a detector is
             available so reference clothing/backgrounds do not leak into generation.
+        low_memory: Downscale oversized inputs to 1280px, run InsightFace on CPU only,
+            and free the ONNX face analyzer immediately after extraction.
 
     Returns:
         A :class:`PreparedFaceConditioning` ready to pass to generation calls.
@@ -556,10 +596,13 @@ def prepare_face_conditioning(
     if effective_combine not in ("mean", "stack"):
         raise ValueError(f"combine must be 'mean' or 'stack', got {effective_combine!r}.")
 
-    pil_images, names = _normalize_face_image_list(face_images)
+    max_side = 1280 if low_memory else 2048
+    pil_images, names = _normalize_face_image_list(face_images, max_side=max_side)
 
     if mode == "clip":
         crops = [_try_crop_face_pil(img) if crop_face else img for img in pil_images]
+        if low_memory:
+            crops = [_downscale_max_side(c, 512) for c in crops]
         return PreparedFaceConditioning(
             mode="clip",
             source_names=names,
@@ -573,6 +616,7 @@ def prepare_face_conditioning(
         pil_images,
         names,
         need_aligned_crops=need_crops,
+        low_memory=low_memory,
     )
 
     stacked = torch.stack(embeddings, dim=0)  # (K, 512)
@@ -609,12 +653,52 @@ def _get_pipe_device_and_dtype(pipe) -> Tuple[torch.device, torch.dtype]:
     return dev, dt
 
 
+def _encode_clip_faces_cached(
+    pipe,
+    prepared: Optional[PreparedFaceConditioning],
+    faces: List[PIL.Image.Image],
+    device: torch.device,
+    output_hidden_state: bool,
+    low_memory: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Encode ``faces`` with ``pipe.encode_image``, temporarily hopping ``image_encoder`` if offloaded."""
+    if (
+        prepared is not None
+        and prepared._cached_clip_pos is not None
+        and prepared._cached_clip_neg is not None
+    ):
+        return prepared._cached_clip_pos, prepared._cached_clip_neg
+
+    img_enc = getattr(pipe, "image_encoder", None)
+    enc_on_cpu = (
+        isinstance(img_enc, torch.nn.Module)
+        and (next(img_enc.parameters(), None) is not None)
+        and next(img_enc.parameters()).device.type == "cpu"
+        and device.type != "cpu"
+    )
+    with _temporary_modules_on_device(
+        pipe, ("image_encoder",), device, enabled=(low_memory or enc_on_cpu)
+    ):
+        with torch.inference_mode():
+            clip_pos, clip_neg = pipe.encode_image(faces, device, 1, output_hidden_state)
+            if low_memory and isinstance(clip_pos, torch.Tensor):
+                clip_pos = clip_pos.detach().cpu()
+                clip_neg = clip_neg.detach().cpu()
+
+    if prepared is not None and isinstance(clip_pos, torch.Tensor):
+        prepared._cached_clip_pos = clip_pos.detach().cpu()
+        prepared._cached_clip_neg = clip_neg.detach().cpu()
+
+    return clip_pos, clip_neg
+
+
 def build_pipeline_face_kwargs(
     pipe,
     prepared: Optional[PreparedFaceConditioning],
     batch_size: int,
     guidance_scale: float,
     shortcut_scale: float = 1.0,
+    low_memory: bool = False,
 ) -> Dict[str, object]:
     """Build ``ip_adapter_image`` / ``ip_adapter_image_embeds`` kwargs for ``pipe(...)``.
 
@@ -633,12 +717,43 @@ def build_pipeline_face_kwargs(
 
     if mode == "clip":
         if prepared is None:
-            blank = PIL.Image.new("RGB", (224, 224), color=(0, 0, 0))
-            return {"ip_adapter_image": [[blank]]}
-        if not prepared.cropped_faces:
-            raise ValueError("PreparedFaceConditioning for 'clip' mode is missing cropped_faces.")
+            faces = [PIL.Image.new("RGB", (224, 224), color=(0, 0, 0))]
+        else:
+            if not prepared.cropped_faces:
+                raise ValueError("PreparedFaceConditioning for 'clip' mode is missing cropped_faces.")
+            faces = list(prepared.cropped_faces)
+
+        img_enc = getattr(pipe, "image_encoder", None)
+        enc_offloaded = (
+            isinstance(img_enc, torch.nn.Module)
+            and (next(img_enc.parameters(), None) is not None)
+            and next(img_enc.parameters()).device.type == "cpu"
+            and device.type != "cpu"
+        )
+        if (low_memory or enc_offloaded) and callable(getattr(pipe, "encode_image", None)) and img_enc is not None:
+            unet = getattr(pipe, "unet", None)
+            proj_container = getattr(unet, "encoder_hid_proj", None)
+            proj_layers = getattr(proj_container, "image_projection_layers", None)
+            output_hidden_state = True
+            if isinstance(proj_layers, (list, tuple, torch.nn.ModuleList)) and len(proj_layers) > 0:
+                output_hidden_state = type(proj_layers[0]).__name__ != "ImageProjection"
+
+            clip_pos, clip_neg = _encode_clip_faces_cached(
+                pipe,
+                prepared,
+                faces,
+                device=device,
+                output_hidden_state=output_hidden_state,
+                low_memory=low_memory,
+            )
+            pos_t = clip_pos.unsqueeze(0).to(device=device, dtype=dtype)
+            if do_cfg:
+                neg_t = clip_neg.unsqueeze(0).to(device=device, dtype=dtype)
+                return {"ip_adapter_image_embeds": [torch.cat([neg_t, pos_t], dim=0)]}
+            return {"ip_adapter_image_embeds": [pos_t]}
+
         # Outer list = 1 IP-Adapter; inner list = 1..N reference face images pooled by Diffusers.
-        return {"ip_adapter_image": [list(prepared.cropped_faces)]}
+        return {"ip_adapter_image": [faces]}
 
     if prepared is None:
         pos_id = torch.zeros((1, 1, 512), device=device, dtype=dtype)
@@ -662,11 +777,20 @@ def build_pipeline_face_kwargs(
             if prepared is None or not prepared.cropped_faces:
                 faces_for_clip = [PIL.Image.new("RGB", (224, 224), color=(0, 0, 0))]
                 combine_mode: FaceCombineStrategy = "mean"
+                cache_target = None
             else:
                 faces_for_clip = list(prepared.cropped_faces)
                 combine_mode = prepared.combine
+                cache_target = prepared
 
-            clip_pos, clip_neg = pipe.encode_image(faces_for_clip, device, 1, True)
+            clip_pos, clip_neg = _encode_clip_faces_cached(
+                pipe,
+                cache_target,
+                faces_for_clip,
+                device=device,
+                output_hidden_state=True,
+                low_memory=low_memory,
+            )
             if combine_mode == "mean" and clip_pos.shape[0] > 1:
                 clip_pos = clip_pos.mean(dim=0, keepdim=True)
                 clip_neg = clip_neg.mean(dim=0, keepdim=True)

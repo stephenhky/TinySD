@@ -14,6 +14,7 @@ from .face import (
     FACE_ADAPTER_PRESETS,
     FaceAdapterSpec,
     PreparedFaceConditioning,
+    clear_face_analyzer_cache,
     prepare_face_conditioning,
     resolve_face_adapter_spec,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "SCHEDULERS",
     "SDImageGenerator",
     "StableDiffusionOutput",
+    "clear_face_analyzer_cache",
     "convert_a1111_to_compel",
     "generate_image",
     "get_stable_diffusion_pipeline",

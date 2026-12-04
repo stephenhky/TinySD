@@ -164,6 +164,40 @@ class TestMultiPhotoFaceConditioning(unittest.TestCase):
         self.assertEqual(proj_layer.shortcut_scale, 0.8)
         self.assertEqual(kw["ip_adapter_image_embeds"][0].shape, (2, 1, 512))
 
+    def test_low_memory_downscales_cpu_insightface_and_caches_clip_embeds(self):
+        big = PIL.Image.new("RGB", (2400, 1800), color=(180, 120, 110))
+        prep_clip = fmod.prepare_face_conditioning(big, mode="clip", crop_face=False, low_memory=True)
+        self.assertLessEqual(max(prep_clip.cropped_faces[0].size), 512)
+
+        pipe = mock.MagicMock()
+        pipe._execution_device = torch.device("cpu")
+        pipe.dtype = torch.float32
+        pipe.image_encoder = torch.nn.Linear(2, 2)
+        pipe.unet.encoder_hid_proj.image_projection_layers = [types.SimpleNamespace()]
+        pipe.encode_image.return_value = (torch.ones((1, 257, 1280)), torch.zeros((1, 257, 1280)))
+
+        kw1 = fmod.build_pipeline_face_kwargs(pipe, prep_clip, batch_size=1, guidance_scale=7.0, low_memory=True)
+        self.assertIn("ip_adapter_image_embeds", kw1)
+        self.assertEqual(kw1["ip_adapter_image_embeds"][0].shape, (2, 1, 257, 1280))
+        self.assertEqual(pipe.encode_image.call_count, 1)
+
+        # Second call reuses cached CPU CLIP tensors without re-running encode_image
+        kw2 = fmod.build_pipeline_face_kwargs(pipe, prep_clip, batch_size=1, guidance_scale=7.0, low_memory=True)
+        self.assertEqual(pipe.encode_image.call_count, 1)
+        self.assertEqual(kw2["ip_adapter_image_embeds"][0].shape, (2, 1, 257, 1280))
+
+        # FaceID low_memory uses cpu_only=True and evicts analyzer cache after extraction
+        v = torch.zeros(512)
+        v[0] = 1.0
+        fake_face = types.SimpleNamespace(bbox=[0, 0, 50, 50], normed_embedding=v.numpy(), kps=None)
+        fake_app = mock.MagicMock()
+        fake_app.get.return_value = [fake_face]
+        fmod._FACE_ANALYZER_CACHE["dummy"] = object()
+        with mock.patch.object(fmod, "_get_insightface_analyzer", return_value=fake_app) as mock_get:
+            fmod.prepare_face_conditioning(self.img1_path, mode="faceid", low_memory=True)
+        mock_get.assert_called_once_with(cpu_only=True)
+        self.assertEqual(len(fmod._FACE_ANALYZER_CACHE), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

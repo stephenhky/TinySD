@@ -128,6 +128,7 @@ generator = SDImageGenerator(
     device="auto",               # uses CUDA, Apple Silicon MPS, or CPU
     face_adapter="plus-face",    # or "faceid" / "faceid-portrait" / "faceid-plusv2"
     face_scale=0.65,
+    low_memory=True,             # recommended on Google Colab T4/L4 (offloads encoders, enables VAE tiling)
 )
 
 # Pre-extract once if generating multiple scenes for the same person:
@@ -154,6 +155,7 @@ result = generator.generate_images(
 - **3–5 clear photos** of the same person (front + slight three-quarter angles, even lighting, no sunglasses/masks or heavy beauty filters) produce the cleanest identity vector.
 - If using `"plus-face"` **without** `.[face]` installed, pre-crop reference images to head-and-shoulders (~1:1) so clothing/backgrounds do not bleed into the prompt.
 - Tune `face_scale` around `0.55–0.75` (lower for freer expressions/poses, higher for stricter facial likeness).
+- **Google Colab (T4 / L4)**: Pass `low_memory=True` to load `fp16` weights with `low_cpu_mem_usage=True`, run InsightFace on CPU with immediate cache eviction, enable VAE slicing/tiling, and keep text/image encoders offloaded to CPU during UNet denoising.
 
 ### Lower-level API
 

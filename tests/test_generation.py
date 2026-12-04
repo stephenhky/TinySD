@@ -172,6 +172,29 @@ class TestGenerateImage(unittest.TestCase):
         with self.assertRaises(ValueError):
             gen.generate_image("portrait", "blurry", pipe, face_images=PIL.Image.new("RGB", (32, 32)))
 
+    def test_low_memory_clears_faceid_plus_clip_embeds_after_call(self):
+        import PIL.Image
+        from tinysd.face import PreparedFaceConditioning
+
+        self.compel.side_effect = lambda p: f"emb[{p}]"
+        pipe = _sd_pipe()
+        pipe._tinysd_face_adapter_mode = "faceid_plus"
+        pipe._tinysd_low_memory = True
+        pipe._execution_device = torch.device("cpu")
+        pipe.dtype = torch.float32
+        proj_layer = types.SimpleNamespace(clip_embeds=None, shortcut_scale=1.0)
+        pipe.unet.encoder_hid_proj.image_projection_layers = [proj_layer]
+        pipe.encode_image.return_value = (torch.ones((1, 257, 1280)), torch.zeros((1, 257, 1280)))
+
+        prep = PreparedFaceConditioning(
+            mode="faceid_plus",
+            source_names=["ref.png"],
+            cropped_faces=[PIL.Image.new("RGB", (224, 224))],
+            id_embeds=torch.ones((1, 1, 512)),
+        )
+        gen.generate_image("portrait", "blurry", pipe, face_images=prep)
+        self.assertIsNone(proj_layer.clip_embeds)
+
 
 if __name__ == "__main__":
     unittest.main()

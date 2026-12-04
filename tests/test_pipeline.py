@@ -419,6 +419,39 @@ class TestGetStableDiffusionPipeline(unittest.TestCase):
         pipe.set_adapters.assert_called_once_with(["faceid_0", "lora_0"], adapter_weights=[0.9, 0.5])
         self.assertEqual(pipe._tinysd_face_adapter_mode, "faceid")
 
+    def test_low_memory_fp16_first_vae_tiling_and_encoder_offload(self):
+        self.m["cuda_avail"].return_value = True
+        moved = self.xl_pipe.to.return_value
+        img_enc = self.m["clip_vision"].from_pretrained.return_value
+
+        pipe = pl.get_stable_diffusion_pipeline(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            None,
+            None,
+            cuda=True,
+            face_adapter="plus-face",
+            low_memory=True,
+        )
+        # Base SDXL loaded with variant='fp16' and low_cpu_mem_usage=True on first try
+        self.m["xl_cls"].from_pretrained.assert_called_once_with(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            torch_dtype=torch.float16,
+            variant="fp16",
+            low_cpu_mem_usage=True,
+        )
+        # Image encoder kept on CPU (not moved to cuda) and loaded with low_cpu_mem_usage=True
+        img_enc.to.assert_not_called()
+        moved.enable_vae_slicing.assert_called_once_with()
+        moved.enable_vae_tiling.assert_called_once_with()
+        moved.load_ip_adapter.assert_called_once_with(
+            "h94/IP-Adapter",
+            subfolder="sdxl_models",
+            weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors",
+            image_encoder_folder=None,
+            low_cpu_mem_usage=True,
+        )
+        self.assertTrue(pipe._tinysd_low_memory)
+
 
 if __name__ == "__main__":
     unittest.main()

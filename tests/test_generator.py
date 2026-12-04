@@ -120,6 +120,34 @@ class TestSDImageGenerator(unittest.TestCase):
         self.assertEqual(out.face_scale, 0.7)
         self.assertEqual(self.gen_image.call_count, 3)
 
+    def test_low_memory_forwarded_and_prepares_face_for_single_image(self):
+        import PIL.Image
+
+        pipe = self.get_pipe.return_value
+        pipe._tinysd_face_adapter_mode = "clip"
+        pipe._tinysd_face_default_combine = "mean"
+
+        g = gmod.SDImageGenerator(
+            "RunDiffusion/Juggernaut-XL-v9",
+            None,
+            None,
+            face_adapter="plus-face",
+            low_memory=True,
+        )
+        _, init_kw = self.get_pipe.call_args
+        self.assertTrue(init_kw["low_memory"])
+
+        with mock.patch.object(g, "prepare_face", wraps=g.prepare_face) as spy_prep:
+            g.generate_images(
+                "1girl",
+                "blurry",
+                nbimages=1,
+                face_images=PIL.Image.new("RGB", (64, 64)),
+                crop_face=False,
+            )
+            spy_prep.assert_called_once()
+        self.assertTrue(self.gen_image.call_args.kwargs["low_memory"])
+
 
 class TestPublicApi(unittest.TestCase):
     def test_package_exports(self):

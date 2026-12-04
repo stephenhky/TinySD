@@ -12,11 +12,17 @@ from .face import (
     FaceAdapterMode,
     FaceCombineStrategy,
     FaceImagesInput,
+    _get_pipe_device_and_dtype,
     build_pipeline_face_kwargs,
     prepare_face_conditioning,
 )
 from .prompt import convert_a1111_to_compel
-from .utils import _ensure_text_model_attr, _is_sdxl_pipeline
+from .utils import (
+    _empty_device_cache,
+    _ensure_text_model_attr,
+    _is_sdxl_pipeline,
+    _temporary_modules_on_device,
+)
 
 
 def _get_multivector_token_map(tokenizer) -> Dict[str, str]:
@@ -116,6 +122,7 @@ def generate_image(
         face_combine: Optional[FaceCombineStrategy] = None,
         crop_face: bool = True,
         face_shortcut_scale: float = 1.0,
+        low_memory: Optional[bool] = None,
 ) -> list[PIL.Image.Image]:
     """Generate images from weighted prompts (and optional 1..N reference face photos).
 
@@ -146,10 +153,20 @@ def generate_image(
         face_combine: Multi-photo FaceID pooling strategy override (``"mean"`` or ``"stack"``).
         crop_face: For CLIP ``plus-face`` mode, crop around detected faces when possible.
         face_shortcut_scale: Shortcut scale for ``faceid-plusv2`` adapters.
+        low_memory: Optional low-memory override. Defaults to the pipeline's
+            ``low_memory`` setting when ``None``.
 
     Returns:
         The list of generated PIL images.
     """
+    pipe_low_mem = getattr(stable_diffusion_pipeline, "_tinysd_low_memory", False)
+    effective_low_memory = (
+        bool(low_memory)
+        if low_memory is not None
+        else (bool(pipe_low_mem) if isinstance(pipe_low_mem, bool) else False)
+    )
+    exec_device, _ = _get_pipe_device_and_dtype(stable_diffusion_pipeline)
+
     if convert_a1111_syntax:
         if isinstance(positive_prompt, list):
             positive_prompt = [convert_a1111_to_compel(p) for p in positive_prompt]
@@ -204,6 +221,7 @@ def generate_image(
             mode=adapter_mode,
             combine=(face_combine if face_combine is not None else default_combine),
             crop_face=crop_face,
+            low_memory=effective_low_memory,
         )
         default_face_scale = getattr(stable_diffusion_pipeline, "_tinysd_face_scale", 0.6)
         effective_face_scale = (
@@ -223,6 +241,7 @@ def generate_image(
                 batch_size=batch_size,
                 guidance_scale=guidance_scale,
                 shortcut_scale=face_shortcut_scale,
+                low_memory=effective_low_memory,
             )
         )
     elif adapter_mode is not None:
@@ -235,63 +254,112 @@ def generate_image(
                 batch_size=batch_size,
                 guidance_scale=guidance_scale,
                 shortcut_scale=face_shortcut_scale,
+                low_memory=effective_low_memory,
             )
         )
 
-    if is_xl:
-        compel = Compel(
-            tokenizer=[stable_diffusion_pipeline.tokenizer, stable_diffusion_pipeline.tokenizer_2],
-            text_encoder=[stable_diffusion_pipeline.text_encoder, stable_diffusion_pipeline.text_encoder_2],
-            returned_embeddings_type=ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
-            requires_pooled=[False, True],
-            truncate_long_prompts=False,
-        )
-        positive_prompt_embeds, positive_pooled = compel(positive_prompt)
-        negative_prompt_embeds, negative_pooled = compel(negative_prompt)
-        [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
-            [positive_prompt_embeds, negative_prompt_embeds]
-        )
-        sd_output = stable_diffusion_pipeline(
-            prompt_embeds=positive_prompt_embeds,
-            negative_prompt_embeds=negative_prompt_embeds,
-            pooled_prompt_embeds=positive_pooled,
-            negative_pooled_prompt_embeds=negative_pooled,
-            height=height,
-            width=width,
-            num_inference_steps=steps,
-            guidance_scale=guidance_scale,
-            generator=generator,
-            output_type="pil",
-            **extra_call_kwargs,
-        )
-    else:
-        emb_type = (
-            ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NORMALIZED
-            if clip_skip and clip_skip >= 2
-            else ReturnedEmbeddingsType.LAST_HIDDEN_STATES_NORMALIZED
-        )
-        compel = Compel(
-            tokenizer=stable_diffusion_pipeline.tokenizer,
-            text_encoder=stable_diffusion_pipeline.text_encoder,
-            returned_embeddings_type=emb_type,
-            truncate_long_prompts=False,
-        )
-        positive_prompt_embeds = compel(positive_prompt)
-        negative_prompt_embeds = compel(negative_prompt)
-        [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
-            [positive_prompt_embeds, negative_prompt_embeds]
-        )
+    text_enc = getattr(stable_diffusion_pipeline, "text_encoder", None)
+    text_enc_offloaded = (
+        isinstance(text_enc, torch.nn.Module)
+        and (next(text_enc.parameters(), None) is not None)
+        and next(text_enc.parameters()).device.type == "cpu"
+        and exec_device.type != "cpu"
+    )
+    hop_text = effective_low_memory or text_enc_offloaded
 
-        sd_output = stable_diffusion_pipeline(
-            prompt_embeds=positive_prompt_embeds,
-            negative_prompt_embeds=negative_prompt_embeds,
-            height=height,
-            width=width,
-            num_inference_steps=steps,
-            guidance_scale=guidance_scale,
-            generator=generator,
-            output_type="pil",
-            **extra_call_kwargs,
-        )
+    try:
+        if is_xl:
+            with _temporary_modules_on_device(
+                stable_diffusion_pipeline,
+                ("text_encoder", "text_encoder_2"),
+                exec_device,
+                enabled=hop_text,
+            ):
+                compel = Compel(
+                    tokenizer=[stable_diffusion_pipeline.tokenizer, stable_diffusion_pipeline.tokenizer_2],
+                    text_encoder=[stable_diffusion_pipeline.text_encoder, stable_diffusion_pipeline.text_encoder_2],
+                    returned_embeddings_type=ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
+                    requires_pooled=[False, True],
+                    truncate_long_prompts=False,
+                )
+                with torch.inference_mode() if effective_low_memory else torch.no_grad():
+                    positive_prompt_embeds, positive_pooled = compel(positive_prompt)
+                    negative_prompt_embeds, negative_pooled = compel(negative_prompt)
+                    [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
+                        [positive_prompt_embeds, negative_prompt_embeds]
+                    )
+                    if hop_text and exec_device.type != "cpu":
+                        if isinstance(positive_prompt_embeds, torch.Tensor):
+                            positive_prompt_embeds = positive_prompt_embeds.to(exec_device)
+                        if isinstance(negative_prompt_embeds, torch.Tensor):
+                            negative_prompt_embeds = negative_prompt_embeds.to(exec_device)
+                        if isinstance(positive_pooled, torch.Tensor):
+                            positive_pooled = positive_pooled.to(exec_device)
+                        if isinstance(negative_pooled, torch.Tensor):
+                            negative_pooled = negative_pooled.to(exec_device)
+
+            sd_output = stable_diffusion_pipeline(
+                prompt_embeds=positive_prompt_embeds,
+                negative_prompt_embeds=negative_prompt_embeds,
+                pooled_prompt_embeds=positive_pooled,
+                negative_pooled_prompt_embeds=negative_pooled,
+                height=height,
+                width=width,
+                num_inference_steps=steps,
+                guidance_scale=guidance_scale,
+                generator=generator,
+                output_type="pil",
+                **extra_call_kwargs,
+            )
+        else:
+            emb_type = (
+                ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NORMALIZED
+                if clip_skip and clip_skip >= 2
+                else ReturnedEmbeddingsType.LAST_HIDDEN_STATES_NORMALIZED
+            )
+            with _temporary_modules_on_device(
+                stable_diffusion_pipeline,
+                ("text_encoder",),
+                exec_device,
+                enabled=hop_text,
+            ):
+                compel = Compel(
+                    tokenizer=stable_diffusion_pipeline.tokenizer,
+                    text_encoder=stable_diffusion_pipeline.text_encoder,
+                    returned_embeddings_type=emb_type,
+                    truncate_long_prompts=False,
+                )
+                with torch.inference_mode() if effective_low_memory else torch.no_grad():
+                    positive_prompt_embeds = compel(positive_prompt)
+                    negative_prompt_embeds = compel(negative_prompt)
+                    [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
+                        [positive_prompt_embeds, negative_prompt_embeds]
+                    )
+                    if hop_text and exec_device.type != "cpu":
+                        if isinstance(positive_prompt_embeds, torch.Tensor):
+                            positive_prompt_embeds = positive_prompt_embeds.to(exec_device)
+                        if isinstance(negative_prompt_embeds, torch.Tensor):
+                            negative_prompt_embeds = negative_prompt_embeds.to(exec_device)
+
+            sd_output = stable_diffusion_pipeline(
+                prompt_embeds=positive_prompt_embeds,
+                negative_prompt_embeds=negative_prompt_embeds,
+                height=height,
+                width=width,
+                num_inference_steps=steps,
+                guidance_scale=guidance_scale,
+                generator=generator,
+                output_type="pil",
+                **extra_call_kwargs,
+            )
+    finally:
+        if effective_low_memory:
+            if adapter_mode == "faceid_plus":
+                unet = getattr(stable_diffusion_pipeline, "unet", None)
+                proj_container = getattr(unet, "encoder_hid_proj", None)
+                proj_layers = getattr(proj_container, "image_projection_layers", None)
+                if isinstance(proj_layers, (list, tuple, torch.nn.ModuleList)) and len(proj_layers) > 0:
+                    proj_layers[0].clip_embeds = None
+            _empty_device_cache(exec_device)
 
     return sd_output.images
