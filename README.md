@@ -119,6 +119,13 @@ Pass `face_adapter` when initializing `SDImageGenerator` and supply one or more 
   same person are automatically pooled (`combine="mean"` L2-normalized centroid, or `combine="stack"`
   for `faceid-portrait`).
 
+| Preset | Feature Extractor | Companion LoRA? | Extra Deps (`pip install -e ".[face]"`) | Memory Footprint | Multi-Photo Default | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`plus-face`** | CLIP ViT-H vision encoder | No | No (uses OpenCV/InsightFace only if installed for cropping) | Higher (loads 632M CLIP ViT-H) | Pools all cropped faces | Zero-setup, Apache-2.0, soft likeness + style transfer |
+| **`faceid`** | InsightFace (512-D ArcFace ID) | Yes | Yes | Lowest (no CLIP ViT-H) | `"mean"` (L2-normalized average) | Lightweight identity preservation with flexible prompts |
+| **`faceid-portrait`** | InsightFace (512-D ArcFace ID) | No | Yes | Lowest (no CLIP ViT-H) | `"stack"` (keeps all `N` photo tokens) | 3–5+ photos of the same person; strong identity without locking pose |
+| **`faceid-plusv2`** | InsightFace ID + CLIP ViT-H aligned face (`shortcut=True`) | Yes | Yes | Highest (loads both InsightFace + CLIP ViT-H) | `"mean"` | Maximum facial likeness + skin/hair/structure fidelity |
+
 ```python
 from tinysd import SDImageGenerator
 
