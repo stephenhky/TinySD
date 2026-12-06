@@ -30,6 +30,22 @@ pip install -e ".[face]"
 
 If you need a specific CUDA build of PyTorch, install it first (see [pytorch.org](https://pytorch.org)).
 
+### Google Colab (TPU)
+
+On a Google Colab **TPU** runtime, replace Colab's default PyTorch build with the matching CPU PyTorch wheel and `torch_tpu`, then install TinySD:
+
+```bash
+# 1. Remove any preinstalled CUDA torch or legacy torch_xla packages
+!pip uninstall -y torch torchvision torchaudio torch_xla
+
+# 2. Install torch_tpu and TinySD against the PyTorch CPU wheel index
+!pip install torch_tpu tinysd --extra-index-url https://download.pytorch.org/whl/cpu
+# Optional: include InsightFace + ONNX Runtime + OpenCV for FaceID adapters
+# !pip install "tinysd[face]" --extra-index-url https://download.pytorch.org/whl/cpu
+```
+
+If `torch` was already imported in the notebook before installation, click **Runtime → Restart session**, then construct `SDImageGenerator(..., device="tpu")` (or `device="auto"`). Models run natively in `bfloat16`; on TPU v5e/v6e runtimes, keep `low_memory=False` unless memory is constrained.
+
 ## Quick start
 
 ```python
