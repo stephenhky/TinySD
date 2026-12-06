@@ -2,8 +2,7 @@
 
 from contextlib import contextmanager
 import gc
-import os
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Iterable, List, Optional, Union
 
 from diffusers import StableDiffusionXLPipeline
 import torch
@@ -42,89 +41,98 @@ def _ensure_text_model_attr(text_encoder) -> None:
 
 
 def _device_type(device: Optional[Union[str, torch.device]]) -> Optional[str]:
-    """Return the normalized device type (e.g. ``'cuda'``, ``'mps'``, ``'xla'``, ``'cpu'``)."""
+    """Return the normalized device type (e.g. ``'cuda'``, ``'mps'``, ``'tpu'``, ``'cpu'``)."""
     if device is None:
         return None
-    if isinstance(device, torch.device):
-        return device.type
-    dev = str(device).strip().lower()
-    if dev == "tpu" or dev.startswith("tpu:"):
-        return "xla"
-    return dev.split(":", 1)[0]
+    if isinstance(device, torch.device) or hasattr(device, "type"):
+        return str(device.type).lower()
+    return str(device).strip().lower().split(":", 1)[0]
 
 
-def _get_xla_device(dev_spec: Optional[str] = None) -> torch.device:
-    """Return the active PyTorch/XLA TPU ``torch.device``, raising ``RuntimeError`` if unavailable."""
+def _get_tpu_device(dev_spec: Optional[str] = None) -> torch.device:
+    """Import ``torch_tpu`` and return the requested TPU ``torch.device``."""
     try:
-        import torch_xla
+        import torch_tpu  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name == "torch_tpu" or (exc.name and exc.name.startswith("torch_tpu.")):
+            raise RuntimeError(
+                "TPU execution requires 'torch_tpu', which is not installed. "
+                "On Google Colab, select a TPU runtime and install via: "
+                "`pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu`"
+            ) from exc
+        raise RuntimeError(
+            f"Failed to import 'torch_tpu' dependency ({exc}). "
+            "Ensure 'torch' (CPU build) and 'torch_tpu' are installed properly."
+        ) from exc
     except ImportError as exc:
         raise RuntimeError(
-            "TPU/XLA execution requires 'torch_xla', which is not installed. "
-            "On Google Colab, select a TPU runtime and ensure 'torch_xla' is installed."
+            f"Failed to load 'torch_tpu' ({exc}). This usually means 'torch' and 'torch_tpu' "
+            "versions or C++ ABIs do not match (or the runtime needs a restart after installation). "
+            "Reinstall matching packages via: "
+            "`pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu`"
         ) from exc
 
-    idx: Optional[int] = None
-    if dev_spec and ":" in dev_spec:
-        idx_str = dev_spec.split(":", 1)[1].strip()
-        if idx_str.isdigit():
-            idx = int(idx_str)
-
-    device_fn = getattr(torch_xla, "device", None)
-    if callable(device_fn):
-        return device_fn(idx) if idx is not None else device_fn()
-
-    from torch_xla.core import xla_model as xm
-
-    return xm.xla_device(idx) if idx is not None else xm.xla_device()
+    spec = (dev_spec or "tpu").strip().lower()
+    if not (spec == "tpu" or spec.startswith("tpu:")):
+        spec = "tpu"
+    return torch.device(spec)
 
 
 def _is_tpu_available() -> bool:
-    """Return ``True`` if ``torch_xla`` is installed and a non-CPU TPU/XLA device is available."""
-    if os.environ.get("PJRT_DEVICE", "").strip().upper() == "CPU":
-        return False
+    """Return ``True`` if ``torch_tpu`` is installed and a TPU accelerator is available."""
     try:
-        dev = _get_xla_device()
-        return isinstance(dev, torch.device) and dev.type == "xla"
-    except Exception:
-        return False
-
-
-def _xla_sync() -> None:
-    """Flush pending lazy XLA operations (``torch_xla.sync()`` / ``xm.mark_step()``) if loaded."""
-    try:
-        import torch_xla
+        import torch_tpu  # noqa: F401
     except ImportError:
-        return
+        return False
 
-    sync_fn = getattr(torch_xla, "sync", None)
-    if callable(sync_fn):
-        sync_fn()
-        return
+    accel = getattr(torch, "accelerator", None)
+    if accel is not None and callable(getattr(accel, "is_available", None)):
+        try:
+            if accel.is_available():
+                cur_fn = getattr(accel, "current_accelerator", None)
+                cur = cur_fn() if callable(cur_fn) else None
+                if cur is None or _device_type(cur) == "tpu":
+                    return True
+        except Exception:
+            pass
+
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is not None and callable(getattr(tpu_mod, "is_available", None)):
+        try:
+            return bool(tpu_mod.is_available())
+        except Exception:
+            pass
 
     try:
-        from torch_xla.core import xla_model as xm
-
-        xm.mark_step()
+        torch.empty(1, device="tpu")
+        return True
     except Exception:
-        pass
+        return False
 
 
-def _inference_context(
-    use_inference_mode: bool = True,
-    device: Optional[Union[str, torch.device]] = None,
-):
-    """Return ``torch.inference_mode()`` unless targeting XLA (where ``torch.no_grad()`` is needed)."""
-    if use_inference_mode and _device_type(device) != "xla":
-        return torch.inference_mode()
-    return torch.no_grad()
+def _tpu_synchronize() -> None:
+    """Synchronize pending TPU accelerator operations via ``torch.accelerator.synchronize()``."""
+    accel = getattr(torch, "accelerator", None)
+    if accel is not None and callable(getattr(accel, "synchronize", None)):
+        try:
+            accel.synchronize()
+        except Exception:
+            pass
 
 
 def _empty_device_cache(device: Optional[Union[str, torch.device]] = None) -> None:
-    """Flush XLA lazy ops (if applicable), run GC, and release unused CUDA/MPS allocator cache."""
+    """Synchronize/release unused CUDA, MPS, or TPU allocator cache and run Python GC."""
     dev_type = _device_type(device)
-    if dev_type == "xla":
-        _xla_sync()
+    if dev_type == "tpu":
+        _tpu_synchronize()
     gc.collect()
+    if dev_type == "tpu":
+        accel = getattr(torch, "accelerator", None)
+        if accel is not None and callable(getattr(accel, "empty_cache", None)):
+            try:
+                accel.empty_cache()
+            except Exception:
+                pass
     if dev_type in (None, "cuda") and torch.cuda.is_available():
         torch.cuda.empty_cache()
     if (
@@ -142,17 +150,17 @@ def _empty_device_cache(device: Optional[Union[str, torch.device]] = None) -> No
 def _offload_modules_to_cpu(holder, attr_names: Iterable[str]) -> bool:
     """Move any ``torch.nn.Module`` attributes in ``attr_names`` on ``holder`` to CPU."""
     mods_to_move: List[torch.nn.Module] = []
-    needs_xla_sync = False
+    needs_tpu_sync = False
     for name in attr_names:
         mod = getattr(holder, name, None)
         if isinstance(mod, torch.nn.Module):
             param = next(mod.parameters(), None)
             if param is not None and param.device.type != "cpu":
-                if param.device.type == "xla":
-                    needs_xla_sync = True
+                if param.device.type == "tpu":
+                    needs_tpu_sync = True
                 mods_to_move.append(mod)
-    if needs_xla_sync:
-        _xla_sync()
+    if needs_tpu_sync:
+        _tpu_synchronize()
     for mod in mods_to_move:
         mod.to("cpu")
     return bool(mods_to_move)
@@ -171,10 +179,10 @@ def _temporary_modules_on_device(
     ``attr_names`` currently residing on CPU is moved to ``target_device`` for the
     duration of the ``with`` block and returned to CPU (with cache cleanup) on exit.
     """
-    if isinstance(target_device, torch.device):
+    if isinstance(target_device, torch.device) or hasattr(target_device, "type"):
         dev = target_device
-    elif _device_type(target_device) == "xla":
-        dev = _get_xla_device(target_device)
+    elif _device_type(target_device) == "tpu":
+        dev = _get_tpu_device(target_device)
     else:
         dev = torch.device(target_device)
 
@@ -191,8 +199,8 @@ def _temporary_modules_on_device(
         yield
     finally:
         if moved_modules:
-            if dev.type == "xla":
-                _xla_sync()
+            if dev.type == "tpu":
+                _tpu_synchronize()
             for mod in moved_modules:
                 mod.to("cpu")
             _empty_device_cache(dev)

@@ -45,7 +45,7 @@ class SDImageGenerator:
             is_sdxl: Optional[bool] = None,
             text_inversion_token: Optional[Union[str, Sequence[str]]] = None,
             lora_scale: Optional[Union[float, Sequence[float]]] = None,
-            device: Optional[Union[Literal["auto", "cuda", "mps", "tpu", "xla", "cpu"], torch.device]] = None,
+            device: Optional[Union[Literal["auto", "cuda", "mps", "tpu", "cpu"], torch.device]] = None,
             face_adapter: Optional[Union[str, PathLike, FaceAdapterSpec]] = None,
             face_scale: float = 0.6,
             face_lora_scale: float = 1.0,
@@ -71,7 +71,7 @@ class SDImageGenerator:
             text_inversion_token: Optional custom trigger token(s) for embeddings.
             lora_scale: Optional LoRA weight scale (float or list of floats).
             device: Optional device override (``"auto"``, ``"cuda"``, ``"mps"``,
-                ``"tpu"`` / ``"xla"``, ``"cpu"``, or a :class:`torch.device`).
+                ``"tpu"``, ``"cpu"``, or a :class:`torch.device`).
             face_adapter: Optional face IP-Adapter preset (``"plus-face"``, ``"faceid"``,
                 ``"faceid-portrait"``, ``"faceid-plusv2"``) or weight path.
             face_scale: Default IP-Adapter face conditioning strength.

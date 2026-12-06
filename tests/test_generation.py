@@ -195,7 +195,13 @@ class TestGenerateImage(unittest.TestCase):
         gen.generate_image("portrait", "blurry", pipe, face_images=prep)
         self.assertIsNone(proj_layer.clip_embeds)
 
-    def test_xla_attaches_step_callback_syncs_and_avoids_inference_mode(self):
+    def test_tpu_generation_uses_inference_mode_in_low_memory(self):
+        try:
+            tpu_dev = torch.device("tpu:0")
+        except RuntimeError:
+            torch.utils.rename_privateuse1_backend("tpu")
+            tpu_dev = torch.device("tpu:0")
+
         observed_inference_mode = []
 
         def fake_compel(p):
@@ -204,19 +210,14 @@ class TestGenerateImage(unittest.TestCase):
 
         self.compel.side_effect = fake_compel
         pipe = _sd_pipe()
-        pipe._execution_device = torch.device("xla:0")
+        pipe._execution_device = tpu_dev
         pipe.dtype = torch.bfloat16
         pipe._tinysd_low_memory = True
 
-        with mock.patch.object(gen, "_xla_sync") as mock_sync:
-            gen.generate_image("cat", "blurry", pipe, steps=4)
-            cb = pipe.call_args.kwargs["callback_on_step_end"]
-            payload = {"latents": "lat"}
-            returned = cb(pipe, 0, 999, payload)
-            self.assertIs(returned, payload)
-            self.assertGreaterEqual(mock_sync.call_count, 2)
-
-        self.assertEqual(observed_inference_mode, [False, False])
+        images = gen.generate_image("cat", "blurry", pipe, steps=4, seed=42)
+        self.assertEqual(images, ["img"])
+        self.assertEqual(observed_inference_mode, [True, True])
+        self.assertNotIn("callback_on_step_end", pipe.call_args.kwargs)
 
 
 if __name__ == "__main__":

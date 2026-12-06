@@ -1,4 +1,4 @@
-import os
+import builtins
 import sys
 import types
 import unittest
@@ -9,15 +9,23 @@ import torch
 
 from tinysd.utils import (
     _device_type,
+    _empty_device_cache,
     _ensure_text_model_attr,
-    _get_xla_device,
-    _inference_context,
+    _get_tpu_device,
     _is_sdxl_pipeline,
     _is_tpu_available,
     _offload_modules_to_cpu,
     _temporary_modules_on_device,
-    _xla_sync,
+    _tpu_synchronize,
 )
+
+
+def _ensure_privateuse1_tpu() -> torch.device:
+    try:
+        return torch.device("tpu:0")
+    except RuntimeError:
+        torch.utils.rename_privateuse1_backend("tpu")
+        return torch.device("tpu:0")
 
 
 class TestIsSdxlPipeline(unittest.TestCase):
@@ -81,61 +89,60 @@ class TestLowMemoryModuleOffloading(unittest.TestCase):
         mock_to.assert_called_once_with("cpu")
 
 
-class TestTpuXlaHelpers(unittest.TestCase):
+class TestTorchTpuHelpers(unittest.TestCase):
     def test_device_type_normalization(self):
+        tpu_dev = _ensure_privateuse1_tpu()
         self.assertIsNone(_device_type(None))
-        self.assertEqual(_device_type("tpu"), "xla")
-        self.assertEqual(_device_type("TPU:1"), "xla")
-        self.assertEqual(_device_type("xla:0"), "xla")
-        self.assertEqual(_device_type(torch.device("xla:0")), "xla")
+        self.assertEqual(_device_type("tpu"), "tpu")
+        self.assertEqual(_device_type("TPU:1"), "tpu")
+        self.assertEqual(_device_type(tpu_dev), "tpu")
         self.assertEqual(_device_type("cuda:1"), "cuda")
         self.assertEqual(_device_type(torch.device("cpu")), "cpu")
 
-    def test_get_xla_device_and_missing_torch_xla(self):
-        with mock.patch.dict(sys.modules, {"torch_xla": None}):
-            with self.assertRaises(RuntimeError):
-                _get_xla_device()
+    def test_get_tpu_device_missing_vs_abi_mismatch(self):
+        with mock.patch.dict(sys.modules, {"torch_tpu": None}):
+            with self.assertRaises(RuntimeError) as missing_ctx:
+                _get_tpu_device()
+            self.assertIn("not installed", str(missing_ctx.exception))
             self.assertFalse(_is_tpu_available())
 
-        fake_xla = types.SimpleNamespace(
-            device=mock.MagicMock(side_effect=lambda idx=None: torch.device(f"xla:{0 if idx is None else idx}"))
+        real_import = builtins.__import__
+
+        def abi_broken_import(name, *args, **kwargs):
+            if name == "torch_tpu":
+                raise ImportError("undefined symbol: _ZN5torch8autograd10deleteNodeE")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.dict(sys.modules, {}, clear=False):
+            sys.modules.pop("torch_tpu", None)
+            with mock.patch.object(builtins, "__import__", side_effect=abi_broken_import):
+                with self.assertRaises(RuntimeError) as abi_ctx:
+                    _get_tpu_device()
+                self.assertIn("versions or C++ ABIs do not match", str(abi_ctx.exception))
+
+    def test_get_tpu_device_and_accelerator_availability(self):
+        _ensure_privateuse1_tpu()
+        fake_tpu_mod = types.SimpleNamespace()
+        fake_accel = types.SimpleNamespace(
+            is_available=mock.MagicMock(return_value=True),
+            current_accelerator=mock.MagicMock(return_value=torch.device("tpu")),
+            synchronize=mock.MagicMock(),
+            empty_cache=mock.MagicMock(),
         )
-        with mock.patch.dict(sys.modules, {"torch_xla": fake_xla}):
-            with mock.patch.dict(os.environ, {"PJRT_DEVICE": "TPU"}, clear=False):
-                self.assertTrue(_is_tpu_available())
-                self.assertEqual(_get_xla_device("tpu"), torch.device("xla:0"))
-                self.assertEqual(_get_xla_device("tpu:2"), torch.device("xla:2"))
-            with mock.patch.dict(os.environ, {"PJRT_DEVICE": "CPU"}, clear=False):
-                self.assertFalse(_is_tpu_available())
+        with mock.patch.dict(sys.modules, {"torch_tpu": fake_tpu_mod}), \
+             mock.patch.object(torch, "accelerator", fake_accel, create=True):
+            self.assertTrue(_is_tpu_available())
+            self.assertEqual(_get_tpu_device("tpu"), torch.device("tpu"))
+            self.assertEqual(_get_tpu_device("tpu:1"), torch.device("tpu:1"))
 
-    def test_xla_sync_prefers_top_level_sync_with_xm_fallback(self):
-        fake_xla = types.SimpleNamespace(sync=mock.MagicMock())
-        with mock.patch.dict(sys.modules, {"torch_xla": fake_xla}):
-            _xla_sync()
-        fake_xla.sync.assert_called_once_with()
+            _tpu_synchronize()
+            fake_accel.synchronize.assert_called_once_with()
 
-        fake_xm = types.SimpleNamespace(mark_step=mock.MagicMock())
-        fake_xla_legacy = types.SimpleNamespace()
-        fake_core = types.SimpleNamespace(xla_model=fake_xm)
-        with mock.patch.dict(
-            sys.modules,
-            {
-                "torch_xla": fake_xla_legacy,
-                "torch_xla.core": fake_core,
-                "torch_xla.core.xla_model": fake_xm,
-            },
-        ):
-            _xla_sync()
-        fake_xm.mark_step.assert_called_once_with()
+            _empty_device_cache(torch.device("tpu:0"))
+            fake_accel.empty_cache.assert_called_once_with()
 
-    def test_inference_context_avoids_inference_mode_on_xla(self):
-        with _inference_context(True, "cuda"):
-            self.assertTrue(torch.is_inference_mode_enabled())
-        with _inference_context(True, torch.device("xla:0")):
-            self.assertFalse(torch.is_inference_mode_enabled())
-            self.assertFalse(torch.is_grad_enabled())
-
-    def test_temporary_modules_on_xla_syncs_before_offload(self):
+    def test_temporary_modules_on_tpu_syncs_before_offload(self):
+        tpu_dev = _ensure_privateuse1_tpu()
         mod = torch.nn.Linear(2, 2)
         holder = types.SimpleNamespace(text_encoder=mod)
         events = []
@@ -144,14 +151,13 @@ class TestTpuXlaHelpers(unittest.TestCase):
             events.append(f"to:{dev}")
             return mod
 
-        with mock.patch("tinysd.utils._xla_sync", side_effect=lambda: events.append("sync")):
+        with mock.patch("tinysd.utils._tpu_synchronize", side_effect=lambda: events.append("sync")):
             with mock.patch.object(mod, "to", side_effect=fake_to):
                 with _temporary_modules_on_device(
-                    holder, ("text_encoder",), torch.device("xla:0"), enabled=True
+                    holder, ("text_encoder",), tpu_dev, enabled=True
                 ):
                     events.append("body")
-        # Module moves to xla:0, runs body, syncs lazy ops before moving back to cpu
-        self.assertEqual(events[:4], ["to:xla:0", "body", "sync", "to:cpu"])
+        self.assertEqual(events[:4], ["to:tpu:0", "body", "sync", "to:cpu"])
 
 
 if __name__ == "__main__":

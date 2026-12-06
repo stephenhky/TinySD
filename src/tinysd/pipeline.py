@@ -23,11 +23,11 @@ from .utils import (
     _device_type,
     _empty_device_cache,
     _ensure_text_model_attr,
-    _get_xla_device,
+    _get_tpu_device,
     _is_sdxl_pipeline,
     _is_tpu_available,
     _offload_modules_to_cpu,
-    _xla_sync,
+    _tpu_synchronize,
 )
 
 #: Deprecated model IDs mapped to their current Hugging Face Hub location.
@@ -191,9 +191,9 @@ def _resolve_device_and_dtype(
     cuda: bool = True,
     device: Optional[Union[str, torch.device]] = None,
 ) -> Tuple[Union[str, torch.device], torch.dtype]:
-    """Resolve target execution device (``cuda`` / ``mps`` / ``xla`` / ``cpu``) and model dtype."""
+    """Resolve target execution device (``cuda`` / ``mps`` / ``tpu`` / ``cpu``) and model dtype."""
     if isinstance(device, torch.device):
-        if device.type == "xla":
+        if device.type == "tpu":
             return device, torch.bfloat16
         if device.type in ("cuda", "mps"):
             return device, torch.float16
@@ -209,15 +209,15 @@ def _resolve_device_and_dtype(
             if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
                 return "mps", torch.float16
             if _is_tpu_available():
-                return _get_xla_device(), torch.bfloat16
+                return _get_tpu_device(), torch.bfloat16
             return "cpu", torch.float32
-        if dev in ("tpu", "xla") or dev.startswith(("tpu:", "xla:")):
-            return _get_xla_device(dev), torch.bfloat16
+        if dev == "tpu" or dev.startswith("tpu:"):
+            return _get_tpu_device(dev), torch.bfloat16
         if dev in ("cuda", "mps", "cpu") or dev.startswith("cuda:"):
             dtype = torch.float16 if (dev.startswith("cuda") or dev == "mps") else torch.float32
             return dev, dtype
         raise ValueError(
-            f"Unknown device {device!r}. Choose 'auto', 'cuda', 'mps', 'tpu', 'xla', or 'cpu'."
+            f"Unknown device {device!r}. Choose 'auto', 'cuda', 'mps', 'tpu', or 'cpu'."
         )
 
     use_cuda = bool(cuda and torch.cuda.is_available())
@@ -606,7 +606,7 @@ def get_stable_diffusion_pipeline(
         is_sdxl: Optional[bool] = None,
         text_inversion_token: Optional[Union[str, Sequence[str]]] = None,
         lora_scale: Optional[Union[float, Sequence[float]]] = None,
-        device: Optional[Union[Literal["auto", "cuda", "mps", "tpu", "xla", "cpu"], torch.device]] = None,
+        device: Optional[Union[Literal["auto", "cuda", "mps", "tpu", "cpu"], torch.device]] = None,
         face_adapter: Optional[Union[str, PathLike, FaceAdapterSpec]] = None,
         face_scale: float = 0.6,
         face_lora_scale: float = 1.0,
@@ -648,8 +648,8 @@ def get_stable_diffusion_pipeline(
         text_inversion_token: Optional custom trigger token(s) overriding filename stems.
         lora_scale: Optional weight scale (float or per-LoRA list of floats) for LoRAs.
         device: Explicit execution device override: ``"auto"`` (prefers CUDA, then Apple
-            Silicon ``"mps"``, then TPU/XLA via ``torch_xla``, then ``"cpu"``), ``"cuda"``,
-            ``"mps"``, ``"tpu"`` / ``"xla"`` (uses ``torch.bfloat16``), ``"cpu"``, or a
+            Silicon ``"mps"``, then Google Cloud TPU via ``torch_tpu``, then ``"cpu"``),
+            ``"cuda"``, ``"mps"``, ``"tpu"`` (uses ``torch.bfloat16``), ``"cpu"``, or a
             :class:`torch.device`. When ``None``, legacy ``cuda`` flag behavior is used.
         face_adapter: Optional face-conditioning IP-Adapter preset (``"plus-face"``,
             ``"faceid"``, ``"faceid-portrait"``, ``"faceid-plusv2"``), local file path,
@@ -803,8 +803,8 @@ def get_stable_diffusion_pipeline(
     if low_memory and target_dev_type != "cpu":
         _offload_modules_to_cpu(pipe, ("text_encoder", "text_encoder_2", "image_encoder"))
         _empty_device_cache(target_device)
-    elif target_dev_type == "xla":
-        _xla_sync()
+    elif target_dev_type == "tpu":
+        _tpu_synchronize()
 
     pipe._tinysd_low_memory = bool(low_memory)
     _ensure_text_model_attr(getattr(pipe, "text_encoder", None))

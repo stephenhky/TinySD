@@ -198,7 +198,13 @@ class TestMultiPhotoFaceConditioning(unittest.TestCase):
         mock_get.assert_called_once_with(cpu_only=True)
         self.assertEqual(len(fmod._FACE_ANALYZER_CACHE), 0)
 
-    def test_xla_encode_clip_faces_avoids_inference_mode(self):
+    def test_tpu_encode_clip_faces_uses_bfloat16(self):
+        try:
+            tpu_dev = torch.device("tpu:0")
+        except RuntimeError:
+            torch.utils.rename_privateuse1_backend("tpu")
+            tpu_dev = torch.device("tpu:0")
+
         prep_clip = fmod.prepare_face_conditioning(self.img1_path, mode="clip", crop_face=False)
         observed_inference_mode = []
 
@@ -207,20 +213,19 @@ class TestMultiPhotoFaceConditioning(unittest.TestCase):
             return (torch.ones((1, 257, 1280)), torch.zeros((1, 257, 1280)))
 
         pipe = mock.MagicMock()
-        pipe._execution_device = torch.device("xla:0")
+        pipe._execution_device = tpu_dev
         pipe.dtype = torch.bfloat16
         img_enc = torch.nn.Linear(2, 2)
         pipe.image_encoder = img_enc
         pipe.unet.encoder_hid_proj.image_projection_layers = [types.SimpleNamespace()]
         pipe.encode_image.side_effect = fake_encode_image
 
-        # Copy to XLA is mocked since no XLA backend is active locally
         orig_to = torch.Tensor.to
 
         def fake_tensor_to(tensor, *args, **kwargs):
             dev = kwargs.get("device", args[0] if args else None)
             dt = kwargs.get("dtype", None)
-            if isinstance(dev, torch.device) and dev.type == "xla":
+            if isinstance(dev, torch.device) and dev.type == "tpu":
                 return orig_to(tensor, dtype=dt) if dt is not None else tensor
             return orig_to(tensor, *args, **kwargs)
 
@@ -229,7 +234,7 @@ class TestMultiPhotoFaceConditioning(unittest.TestCase):
             kw = fmod.build_pipeline_face_kwargs(
                 pipe, prep_clip, batch_size=1, guidance_scale=7.0, low_memory=True
             )
-        self.assertEqual(observed_inference_mode, [False])
+        self.assertEqual(observed_inference_mode, [True])
         self.assertEqual(kw["ip_adapter_image_embeds"][0].dtype, torch.bfloat16)
 
 
