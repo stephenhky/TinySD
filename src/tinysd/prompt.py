@@ -76,6 +76,10 @@ def convert_a1111_to_compel(prompt: str) -> str:
     Examples:
         >>> convert_a1111_to_compel("a (cat:1.3) on a [mat]")
         'a (cat)1.3 on a (mat)-'
+        >>> convert_a1111_to_compel("a ((red)) car <lora:style:0.8>")
+        'a ((red)+)+ car'
+        >>> convert_a1111_to_compel("a cat BREAK a dog")
+        '("a cat", "a dog").and()'
     """
     if not prompt or not prompt.strip():
         return prompt
