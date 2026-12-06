@@ -452,6 +452,65 @@ class TestGetStableDiffusionPipeline(unittest.TestCase):
         )
         self.assertTrue(pipe._tinysd_low_memory)
 
+    def _tpu_device(self) -> torch.device:
+        try:
+            return torch.device("tpu:0")
+        except RuntimeError:
+            torch.utils.rename_privateuse1_backend("tpu")
+            return torch.device("tpu:0")
+
+    def test_tpu_device_uses_bfloat16_skips_sdxl_force_upcast_and_syncs(self):
+        tpu_dev = self._tpu_device()
+        moved = self.xl_pipe.to.return_value
+        with mock.patch.object(pl, "_get_tpu_device", return_value=tpu_dev) as mock_get_tpu, \
+             mock.patch.object(pl, "_tpu_synchronize") as mock_sync:
+            pipe = pl.get_stable_diffusion_pipeline(
+                "stabilityai/stable-diffusion-xl-base-1.0",
+                None,
+                None,
+                device="tpu",
+            )
+        mock_get_tpu.assert_called_once_with("tpu")
+        self.m["xl_cls"].from_pretrained.assert_called_once_with(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            torch_dtype=torch.bfloat16,
+        )
+        self.xl_pipe.to.assert_called_once_with(tpu_dev)
+        moved.vae.register_to_config.assert_not_called()
+        mock_sync.assert_called_once_with()
+        self.assertIs(pipe, moved)
+
+    def test_auto_device_selects_tpu_when_cuda_and_mps_unavailable(self):
+        tpu_dev = self._tpu_device()
+        moved = self.sd_pipe.to.return_value
+        with mock.patch.object(torch.backends.mps, "is_available", return_value=False), \
+             mock.patch.object(pl, "_is_tpu_available", return_value=True), \
+             mock.patch.object(pl, "_get_tpu_device", return_value=tpu_dev), \
+             mock.patch.object(pl, "_tpu_synchronize"):
+            pipe = pl.get_stable_diffusion_pipeline("some/sd-model", None, None, device="auto")
+        _, kwargs = self.m["sd_cls"].from_pretrained.call_args
+        self.assertEqual(kwargs["torch_dtype"], torch.bfloat16)
+        self.sd_pipe.to.assert_called_once_with(tpu_dev)
+        self.assertIs(pipe, moved)
+
+    def test_tpu_low_memory_prefers_fp16_variant_and_casts_to_bfloat16(self):
+        tpu_dev = self._tpu_device()
+        with mock.patch.object(pl, "_get_tpu_device", return_value=tpu_dev), \
+             mock.patch.object(pl, "_tpu_synchronize"):
+            pl.get_stable_diffusion_pipeline(
+                "stabilityai/stable-diffusion-xl-base-1.0",
+                None,
+                None,
+                device="tpu",
+                low_memory=True,
+            )
+        self.m["xl_cls"].from_pretrained.assert_called_once_with(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            torch_dtype=torch.bfloat16,
+            variant="fp16",
+            low_cpu_mem_usage=True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

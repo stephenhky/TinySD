@@ -20,10 +20,14 @@ from transformers import AutoModel, AutoTokenizer, CLIPVisionModelWithProjection
 from .face import FaceAdapterSpec, resolve_face_adapter_spec
 from .schedulers import set_scheduler
 from .utils import (
+    _device_type,
     _empty_device_cache,
     _ensure_text_model_attr,
+    _get_tpu_device,
     _is_sdxl_pipeline,
+    _is_tpu_available,
     _offload_modules_to_cpu,
+    _tpu_synchronize,
 )
 
 #: Deprecated model IDs mapped to their current Hugging Face Hub location.
@@ -168,7 +172,7 @@ def _from_pretrained_with_variant_fallback(
     """Call ``cls.from_pretrained`` with automatic ``variant='fp16'`` fallback (or fp16-first)."""
     if variant is not None:
         return cls.from_pretrained(model_id, torch_dtype=dtype, variant=variant, **extra_kwargs)
-    if prefer_fp16_variant and dtype == torch.float16:
+    if prefer_fp16_variant and dtype in (torch.float16, torch.bfloat16):
         try:
             return cls.from_pretrained(model_id, torch_dtype=dtype, variant="fp16", **extra_kwargs)
         except (OSError, ValueError) as exc:
@@ -185,24 +189,36 @@ def _from_pretrained_with_variant_fallback(
 
 def _resolve_device_and_dtype(
     cuda: bool = True,
-    device: Optional[str] = None,
-) -> Tuple[str, torch.dtype]:
-    """Resolve target execution device (``cuda`` / ``mps`` / ``cpu``) and model dtype."""
+    device: Optional[Union[str, torch.device]] = None,
+) -> Tuple[Union[str, torch.device], torch.dtype]:
+    """Resolve target execution device (``cuda`` / ``mps`` / ``tpu`` / ``cpu``) and model dtype."""
+    if isinstance(device, torch.device):
+        if device.type == "tpu":
+            return device, torch.bfloat16
+        if device.type in ("cuda", "mps"):
+            return device, torch.float16
+        if device.type == "cpu":
+            return "cpu", torch.float32
+        return device, torch.float32
+
     if device is not None:
         dev = device.strip().lower()
         if dev == "auto":
             if torch.cuda.is_available():
-                target = "cuda"
-            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                target = "mps"
-            else:
-                target = "cpu"
-        elif dev in ("cuda", "mps", "cpu"):
-            target = dev
-        else:
-            raise ValueError(f"Unknown device {device!r}. Choose 'auto', 'cuda', 'mps', or 'cpu'.")
-        dtype = torch.float16 if target in ("cuda", "mps") else torch.float32
-        return target, dtype
+                return "cuda", torch.float16
+            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                return "mps", torch.float16
+            if _is_tpu_available():
+                return _get_tpu_device(), torch.bfloat16
+            return "cpu", torch.float32
+        if dev == "tpu" or dev.startswith("tpu:"):
+            return _get_tpu_device(dev), torch.bfloat16
+        if dev in ("cuda", "mps", "cpu") or dev.startswith("cuda:"):
+            dtype = torch.float16 if (dev.startswith("cuda") or dev == "mps") else torch.float32
+            return dev, dtype
+        raise ValueError(
+            f"Unknown device {device!r}. Choose 'auto', 'cuda', 'mps', 'tpu', or 'cpu'."
+        )
 
     use_cuda = bool(cuda and torch.cuda.is_available())
     return ("cuda", torch.float16) if use_cuda else ("cpu", torch.float32)
@@ -212,7 +228,7 @@ def _load_vae(
     pipe: Union[StableDiffusionPipeline, StableDiffusionXLPipeline],
     vae_input_path: Optional[Union[PathLike, str]],
     dtype: torch.dtype,
-    target_device: str,
+    target_device: Union[str, torch.device],
     variant: Optional[str] = None,
     low_memory: bool = False,
 ) -> bool:
@@ -253,7 +269,7 @@ def _load_vae(
             prefer_fp16_variant=low_memory,
         )
 
-    if target_device != "cpu":
+    if _device_type(target_device) != "cpu":
         pipe.vae = pipe.vae.to(target_device, dtype=dtype)
     return True
 
@@ -372,7 +388,7 @@ def _load_face_adapter(
     face_adapter: Optional[Union[str, PathLike, FaceAdapterSpec]],
     is_sdxl: bool,
     dtype: torch.dtype,
-    target_device: str,
+    target_device: Union[str, torch.device],
     face_scale: float = 0.6,
     face_lora_scale: float = 1.0,
     face_image_encoder_path: Optional[Union[PathLike, str]] = None,
@@ -409,7 +425,7 @@ def _load_face_adapter(
             prefer_fp16_variant=low_memory,
         )
         # In low_memory mode, keep image_encoder on CPU; face.py hops it briefly when encoding faces.
-        if target_device != "cpu" and not low_memory:
+        if _device_type(target_device) != "cpu" and not low_memory:
             image_encoder = image_encoder.to(target_device)
         pipe.register_modules(image_encoder=image_encoder)
 
@@ -590,7 +606,7 @@ def get_stable_diffusion_pipeline(
         is_sdxl: Optional[bool] = None,
         text_inversion_token: Optional[Union[str, Sequence[str]]] = None,
         lora_scale: Optional[Union[float, Sequence[float]]] = None,
-        device: Optional[Literal["auto", "cuda", "mps", "cpu"]] = None,
+        device: Optional[Union[Literal["auto", "cuda", "mps", "tpu", "cpu"], torch.device]] = None,
         face_adapter: Optional[Union[str, PathLike, FaceAdapterSpec]] = None,
         face_scale: float = 0.6,
         face_lora_scale: float = 1.0,
@@ -632,8 +648,9 @@ def get_stable_diffusion_pipeline(
         text_inversion_token: Optional custom trigger token(s) overriding filename stems.
         lora_scale: Optional weight scale (float or per-LoRA list of floats) for LoRAs.
         device: Explicit execution device override: ``"auto"`` (prefers CUDA, then Apple
-            Silicon ``"mps"``, then ``"cpu"``), ``"cuda"``, ``"mps"``, or ``"cpu"``.
-            When ``None``, legacy ``cuda`` flag behavior is used.
+            Silicon ``"mps"``, then Google Cloud TPU via ``torch_tpu``, then ``"cpu"``),
+            ``"cuda"``, ``"mps"``, ``"tpu"`` (uses ``torch.bfloat16``), ``"cpu"``, or a
+            :class:`torch.device`. When ``None``, legacy ``cuda`` flag behavior is used.
         face_adapter: Optional face-conditioning IP-Adapter preset (``"plus-face"``,
             ``"faceid"``, ``"faceid-portrait"``, ``"faceid-plusv2"``), local file path,
             Hub file subpath, or :class:`tinysd.face.FaceAdapterSpec`.
@@ -717,7 +734,9 @@ def get_stable_diffusion_pipeline(
                 and not os.path.exists(resolved_model_id)
             ):
                 repo_files = list_repo_files(resolved_model_id)
-                ckpt_file = _select_hub_checkpoint_file(repo_files, prefer_fp16=(dtype == torch.float16))
+                ckpt_file = _select_hub_checkpoint_file(
+                    repo_files, prefer_fp16=(dtype in (torch.float16, torch.bfloat16))
+                )
                 if ckpt_file is None:
                     raise exc
                 ckpt_path = hf_hub_download(repo_id=resolved_model_id, filename=ckpt_file)
@@ -732,7 +751,8 @@ def get_stable_diffusion_pipeline(
             else:
                 raise
 
-    if target_device != "cpu":
+    target_dev_type = _device_type(target_device)
+    if target_dev_type != "cpu":
         pipe = pipe.to(target_device)
     if low_memory:
         _empty_device_cache(target_device)
@@ -749,8 +769,9 @@ def get_stable_diffusion_pipeline(
     )
     if (
         not custom_vae_loaded
-        and target_device != "cpu"
+        and target_dev_type != "cpu"
         and loaded_xl
+        and dtype == torch.float16
         and hasattr(getattr(pipe, "vae", None), "register_to_config")
     ):
         pipe.vae.register_to_config(force_upcast=True)
@@ -779,9 +800,11 @@ def get_stable_diffusion_pipeline(
         embedding_token=text_inversion_token,
     )
 
-    if low_memory and target_device != "cpu":
+    if low_memory and target_dev_type != "cpu":
         _offload_modules_to_cpu(pipe, ("text_encoder", "text_encoder_2", "image_encoder"))
         _empty_device_cache(target_device)
+    elif target_dev_type == "tpu":
+        _tpu_synchronize()
 
     pipe._tinysd_low_memory = bool(low_memory)
     _ensure_text_model_attr(getattr(pipe, "text_encoder", None))
