@@ -808,6 +808,7 @@ def get_stable_diffusion_pipeline(
     elif target_dev_type == "tpu":
         _tpu_synchronize()
 
+    pipe._tinysd_device = str(target_device)
     pipe._tinysd_low_memory = bool(low_memory)
     _ensure_text_model_attr(getattr(pipe, "text_encoder", None))
     _ensure_text_model_attr(getattr(pipe, "text_encoder_2", None))

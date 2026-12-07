@@ -20,6 +20,17 @@ from .pipeline import get_stable_diffusion_pipeline
 from .schemas import StableDiffusionOutput
 
 
+def _resolve_pipe_device_name(pipe) -> Optional[str]:
+    """Return the execution device string recorded on ``pipe``, if available."""
+    for attr in ("_tinysd_device", "_execution_device", "device"):
+        val = getattr(pipe, attr, None)
+        if isinstance(val, torch.device):
+            return str(val)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 class SDImageGenerator:
     """Load a pipeline once and generate images repeatedly with it.
 
@@ -315,4 +326,5 @@ class SDImageGenerator:
             face_adapter_name=(self._face_adapter_name if face_images is not None else None),
             face_image_names=face_names,
             face_scale=recorded_face_scale,
+            device=_resolve_pipe_device_name(self._pipe),
         )

@@ -15,7 +15,7 @@ Pass `device` when initializing {py:class}`~tinysd.generator.SDImageGenerator` o
 | `"cpu"` | CPU execution | `float32` |
 | `None` *(default)* | Legacy `cuda=True` behavior (`cuda` if available, else `cpu`) | `float16` (CUDA) / `float32` (CPU) |
 
-You can also pass a `torch.device` object directly.
+You can also pass a `torch.device` object directly. When generating via {py:meth}`~tinysd.generator.SDImageGenerator.generate_images`, the resolved execution device string (e.g. `"cuda"`, `"mps"`, `"tpu"`, `"cpu"`) is recorded on the returned {py:class}`~tinysd.schemas.StableDiffusionOutput` as `result.device`.
 
 ## Low-Memory Mode (`low_memory=True`)
 

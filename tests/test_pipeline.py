@@ -478,6 +478,7 @@ class TestGetStableDiffusionPipeline(unittest.TestCase):
         self.xl_pipe.to.assert_called_once_with(tpu_dev)
         moved.vae.register_to_config.assert_not_called()
         mock_sync.assert_called_once_with()
+        self.assertEqual(pipe._tinysd_device, "tpu:0")
         self.assertIs(pipe, moved)
 
     def test_auto_device_selects_tpu_when_cuda_and_mps_unavailable(self):

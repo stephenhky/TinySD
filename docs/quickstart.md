@@ -30,10 +30,10 @@ result = generator.generate_images(
 for i, image in enumerate(result.images):
     image.save(f"cat_{i}.png")
 
-print(result.seed, result.steps, result.base_model_id)
+print(result.seed, result.steps, result.device, result.base_model_id)
 ```
 
-{py:meth}`~tinysd.generator.SDImageGenerator.generate_images` returns a {py:class}`~tinysd.schemas.StableDiffusionOutput` dataclass containing the generated PIL images and the metadata used to produce them (`base_model_id`, `lora_file_name`, `vae_file_name`, prompts, dimensions, `steps`, `guidance_scale`, `seed`, and optional face-adapter metadata).
+{py:meth}`~tinysd.generator.SDImageGenerator.generate_images` returns a {py:class}`~tinysd.schemas.StableDiffusionOutput` dataclass containing the generated PIL images and the metadata used to produce them (`base_model_id`, `lora_file_name`, `vae_file_name`, prompts, dimensions, `steps`, `guidance_scale`, `seed`, `device`, and optional face-adapter metadata).
 
 When `seed` is provided, image `i` uses `seed + i`, making multi-image runs deterministic and reproducible.
 

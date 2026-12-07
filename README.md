@@ -72,11 +72,11 @@ result = generator.generate_images(
 for i, image in enumerate(result.images):
     image.save(f"cat_{i}.png")
 
-print(result.seed, result.steps, result.base_model_id)
+print(result.seed, result.steps, result.device, result.base_model_id)
 ```
 
 `generate_images` returns a `StableDiffusionOutput` dataclass that holds the generated PIL images and the
-settings used to produce them (model, LoRA/VAE file names, prompts, size, steps, guidance scale, seed).
+settings used to produce them (model, LoRA/VAE file names, prompts, size, steps, guidance scale, seed, device, and optional face-adapter metadata).
 When `seed` is given, image `i` uses `seed + i`, so results are reproducible.
 
 ## Usage examples
