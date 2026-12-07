@@ -158,6 +158,10 @@ def generate_image(
 
     Returns:
         The list of generated PIL images.
+
+    Raises:
+        ValueError: If ``face_images`` is provided on a pipeline that was not
+            initialized with a ``face_adapter``.
     """
     pipe_low_mem = getattr(stable_diffusion_pipeline, "_tinysd_low_memory", False)
     effective_low_memory = (

@@ -25,6 +25,7 @@ class StableDiffusionOutput:
         face_adapter_name: Name/file of the face IP-Adapter used, or ``None``.
         face_image_names: Comma-separated reference face photo names, or ``None``.
         face_scale: Effective face IP-Adapter scale used, or ``None``.
+        face_name: Optional user-supplied label identifying the reference face for record keeping.
     """
 
     base_model_id: str

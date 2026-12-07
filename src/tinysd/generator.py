@@ -175,6 +175,9 @@ class SDImageGenerator:
 
         Returns:
             A reusable :class:`tinysd.face.PreparedFaceConditioning` instance.
+
+        Raises:
+            ValueError: If no ``face_adapter`` was configured on this generator.
         """
         mode = _infer_pipe_face_mode(self._pipe)
         if mode is None:
@@ -236,7 +239,12 @@ class SDImageGenerator:
             low_memory: Optional low-memory override for this generation call.
 
         Returns:
-            A :class:`StableDiffusionOutput` with the images and generation settings.
+            A :class:`~tinysd.schemas.StableDiffusionOutput` with the images and
+            generation settings.
+
+        Raises:
+            ValueError: If ``face_images`` is passed without a configured
+                ``face_adapter``.
         """
         face_names = format_face_source_names(face_images)
         effective_low_mem = self._low_memory if low_memory is None else bool(low_memory)

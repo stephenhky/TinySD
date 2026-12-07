@@ -15,9 +15,13 @@ import torch.nn.functional as F
 
 from .utils import _empty_device_cache, _temporary_modules_on_device
 
+#: Supported face IP-Adapter conditioning modes.
 FaceAdapterMode = Literal["clip", "faceid", "faceid_plus"]
+#: Multi-photo FaceID embedding aggregation strategy (``"mean"`` or ``"stack"``).
 FaceCombineStrategy = Literal["mean", "stack"]
+#: Accepted single reference image input (file path or PIL image).
 SingleFaceImageInput = Union[str, PathLike, PIL.Image.Image]
+#: Accepted face conditioning input (single image, sequence of images, or pre-computed conditioning).
 FaceImagesInput = Union[SingleFaceImageInput, Sequence[SingleFaceImageInput], "PreparedFaceConditioning"]
 
 
@@ -369,7 +373,12 @@ def _normalize_face_image_list(
 
 
 def clear_face_analyzer_cache() -> None:
-    """Release any cached InsightFace ``FaceAnalysis`` models from memory."""
+    """Release any cached InsightFace ``FaceAnalysis`` models from memory.
+
+    Clears the internal ONNX analyzer cache and triggers Python garbage
+    collection. Useful for reclaiming CPU/GPU memory after extracting face
+    embeddings.
+    """
     _FACE_ANALYZER_CACHE.clear()
     gc.collect()
 
@@ -563,6 +572,7 @@ def prepare_face_conditioning(
     """Prepare reusable face conditioning from 1 or multiple reference photos of a person.
 
     When multiple photos of the same person are provided:
+
     - For ``mode="clip"`` (``plus-face``), all cropped face images are kept so Diffusers'
       IP-Adapter cross-attention pools features across every reference angle/lighting.
     - For ``mode="faceid"`` / ``"faceid_plus"``, ``combine="mean"`` averages the 512-D
@@ -583,6 +593,13 @@ def prepare_face_conditioning(
 
     Returns:
         A :class:`PreparedFaceConditioning` ready to pass to generation calls.
+
+    Raises:
+        ValueError: If ``face_images`` is empty, ``combine`` is invalid, an existing
+            :class:`PreparedFaceConditioning` has a mismatched ``mode``, or no face is
+            detected in any photo in FaceID modes.
+        TypeError: If ``face_images`` or any entry has an unsupported type.
+        ImportError: If FaceID mode is requested without ``insightface`` installed.
     """
     if isinstance(face_images, PreparedFaceConditioning):
         if face_images.mode != mode:
@@ -705,6 +722,26 @@ def build_pipeline_face_kwargs(
     If ``prepared`` is ``None`` while ``pipe`` has an active IP-Adapter loaded, this
     builds zeroed conditioning so pure text-to-image calls on the same pipeline still
     succeed when ``ip_adapter_scale`` is set to ``0.0``.
+
+    Args:
+        pipe: A diffusers pipeline with an optional loaded face IP-Adapter.
+        prepared: Pre-computed :class:`PreparedFaceConditioning`, or ``None`` for
+            zeroed fallback conditioning.
+        batch_size: Number of prompts in the current pipeline call.
+        guidance_scale: Classifier-free guidance scale (values ``> 1.0`` include
+            unconditional negative face embeddings).
+        shortcut_scale: Shortcut projection scale for ``faceid-plusv2`` adapters.
+        low_memory: Temporarily move offloaded CLIP image encoders onto the execution
+            device and cache encoded tensors on CPU.
+
+    Returns:
+        A dictionary of keyword arguments (``ip_adapter_image`` or
+        ``ip_adapter_image_embeds``) to unpack into ``pipe(...)``, or ``{}`` if no
+        face adapter is active.
+
+    Raises:
+        ValueError: If ``prepared`` is missing required ``cropped_faces`` (in
+            ``"clip"`` mode) or ``id_embeds`` (in ``"faceid"`` / ``"faceid_plus"`` mode).
     """
     mode: Optional[FaceAdapterMode] = (
         prepared.mode if prepared is not None else getattr(pipe, "_tinysd_face_adapter_mode", None)
@@ -810,7 +847,16 @@ def build_pipeline_face_kwargs(
 def format_face_source_names(
     face_images: Optional[FaceImagesInput],
 ) -> Optional[str]:
-    """Return a comma-separated summary of reference photo names for output metadata."""
+    """Return a comma-separated summary of reference photo names for output metadata.
+
+    Args:
+        face_images: A single image/path, sequence of images/paths,
+            :class:`PreparedFaceConditioning`, or ``None``.
+
+    Returns:
+        Comma-separated basenames or synthetic labels (e.g. ``"front.jpg, side.jpg"``),
+        or ``None`` if no valid entries are present.
+    """
     if face_images is None:
         return None
     if isinstance(face_images, PreparedFaceConditioning):

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tinysd"
-version = "0.0.4a1"
+version = "0.0.4a2"
 description = "A small wrapper around diffusers for Stable Diffusion 1.x and SDXL with A1111-style prompts."
 readme = "README.md"
 license = "MIT"
@@ -30,6 +30,17 @@ face = [
     "onnxruntime",
     "opencv-python",
 ]
+docs = [
+    "sphinx>=7.0,<9.0",
+    "furo>=2024.1.29",
+    "myst-parser>=3.0",
+    "sphinx-copybutton>=0.5.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/stephenhky/TinySD"
+Documentation = "https://tinysd.readthedocs.io/"
+Repository = "https://github.com/stephenhky/TinySD"
 
 [tool.setuptools.packages.find]
 where = ["src"]

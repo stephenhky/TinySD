@@ -664,11 +664,13 @@ def get_stable_diffusion_pipeline(
             and offloads text/image encoders to CPU except during their brief encoding pass).
 
     Returns:
-        The configured :class:`StableDiffusionPipeline` or
-        :class:`StableDiffusionXLPipeline`.
+        The configured :class:`diffusers.StableDiffusionPipeline` or
+        :class:`diffusers.StableDiffusionXLPipeline`.
 
     Raises:
-        ValueError: If ``scheduler_name`` is unknown or LoRA/token lengths mismatch.
+        ValueError: If ``scheduler_name``, ``device``, or ``face_adapter`` is unknown,
+            or if ``lora_scale`` / ``text_inversion_token`` lengths mismatch.
+        RuntimeError: If ``device="tpu"`` is requested without ``torch_tpu`` installed.
 
     Warns:
         UserWarning: If only one of ``text_encoder_id`` / ``tokenizer_id`` is given;

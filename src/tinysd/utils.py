@@ -27,7 +27,7 @@ def _is_sdxl_pipeline(pipe) -> bool:
 
 
 def _ensure_text_model_attr(text_encoder) -> None:
-    """Ensure compatibility with transformers >= 5.6 where CLIPTextModel flattened `.text_model`.
+    """Ensure compatibility with transformers >= 5.6 where CLIPTextModel flattened ``.text_model``.
 
     If ``text_encoder`` lacks a ``text_model`` attribute, a property returning the
     encoder itself is added to its class, so Compel can keep accessing
