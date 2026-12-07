@@ -61,6 +61,7 @@ class TestSDImageGenerator(unittest.TestCase):
         self.assertIsNone(g._vae_file_name)
 
     def test_generate_images_with_seed(self):
+        self.get_pipe.return_value._tinysd_device = "cuda"
         g = gmod.SDImageGenerator("model", "/x/lora.pt", None)
         out = g.generate_images("pos", "neg", height=64, width=128, steps=4, guidance_scale=5.0,
                                 seed=7, nbimages=3, clip_skip=2)
@@ -72,9 +73,25 @@ class TestSDImageGenerator(unittest.TestCase):
         self.assertEqual(kwargs["clip_skip"], 2)
         self.assertEqual(
             (out.base_model_id, out.lora_file_name, out.vae_file_name, out.positive_prompt,
-             out.negative_prompt, out.height, out.width, out.steps, out.guidance_scale, out.seed),
-            ("model", "lora.pt", None, "pos", "neg", 64, 128, 4, 5.0, 7),
+             out.negative_prompt, out.height, out.width, out.steps, out.guidance_scale, out.seed,
+             out.device),
+            ("model", "lora.pt", None, "pos", "neg", 64, 128, 4, 5.0, 7, "cuda"),
         )
+
+    def test_output_device_defaults_to_none_for_backward_compat(self):
+        out = StableDiffusionOutput(
+            base_model_id="m",
+            lora_file_name=None,
+            vae_file_name=None,
+            positive_prompt="p",
+            negative_prompt="n",
+            height=64,
+            width=64,
+            steps=1,
+            guidance_scale=7.5,
+            seed=1,
+        )
+        self.assertIsNone(out.device)
 
     def test_generate_images_without_seed(self):
         g = gmod.SDImageGenerator("model", None, None)

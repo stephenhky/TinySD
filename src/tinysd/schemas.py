@@ -25,6 +25,9 @@ class StableDiffusionOutput:
         face_adapter_name: Name/file of the face IP-Adapter used, or ``None``.
         face_image_names: Comma-separated reference face photo names, or ``None``.
         face_scale: Effective face IP-Adapter scale used, or ``None``.
+        face_name: Optional user-supplied label identifying the reference face for record keeping.
+        device: Execution device on which the images were generated (e.g. ``"cuda"``,
+            ``"mps"``, ``"tpu"``, ``"cpu"``), or ``None``.
     """
 
     base_model_id: str
@@ -42,3 +45,4 @@ class StableDiffusionOutput:
     face_image_names: Optional[str] = None
     face_scale: Optional[float] = None
     face_name: Optional[str] = None    # for user to enter information about the given face for record
+    device: Optional[str] = None

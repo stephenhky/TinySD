@@ -13,11 +13,11 @@ the conveniences of the AUTOMATIC1111 (A1111) WebUI:
 - **Add-ons**: custom VAE, single or multiple LoRA weights (with adjustable `lora_scale`), single or multiple
   textual inversion embeddings (including multi-vector and dual-encoder SDXL embeddings), custom text encoder/tokenizer,
   and **face-reference IP-Adapters** (`plus-face`, `faceid`, `faceid-portrait`, `faceid-plusv2`) from 1 or multiple reference photos.
-- **CLIP skip** for SD 1.x models, **Apple Silicon (`mps`) / CUDA (`device="auto"`)**, and **reproducible seeds**.
+- **CLIP skip** for SD 1.x models, **CUDA / Apple Silicon (`mps`) / TPU (`tpu`)** support (`device="auto"`), and **reproducible seeds**.
 
 ## Installation
 
-Requires Python ≥ 3.9. A CUDA GPU or Apple Silicon (`device="auto"` / `device="mps"`) is recommended; TinySD falls back to CPU (`float32`) otherwise.
+Requires Python ≥ 3.9. A CUDA GPU, Apple Silicon (`device="mps"`), or Google Cloud / Colab TPU (`device="tpu"` / `device="auto"`, via `torch_tpu` in `bfloat16`) is recommended; TinySD falls back to CPU (`float32`) otherwise.
 
 ```bash
 git clone <this-repo> TinySD
@@ -29,6 +29,22 @@ pip install -e ".[face]"
 ```
 
 If you need a specific CUDA build of PyTorch, install it first (see [pytorch.org](https://pytorch.org)).
+
+### Google Colab (TPU)
+
+On a Google Colab **TPU** runtime, replace Colab's default PyTorch build with the matching CPU PyTorch wheel and `torch_tpu`, then install TinySD:
+
+```bash
+# 1. Remove any preinstalled CUDA torch or legacy torch_xla packages
+!pip uninstall -y torch torchvision torchaudio torch_xla
+
+# 2. Install torch_tpu and TinySD against the PyTorch CPU wheel index
+!pip install torch_tpu tinysd --extra-index-url https://download.pytorch.org/whl/cpu
+# Optional: include InsightFace + ONNX Runtime + OpenCV for FaceID adapters
+# !pip install "tinysd[face]" --extra-index-url https://download.pytorch.org/whl/cpu
+```
+
+If `torch` was already imported in the notebook before installation, click **Runtime → Restart session**, then construct `SDImageGenerator(..., device="tpu")` (or `device="auto"`). Models run natively in `bfloat16`; on TPU v5e/v6e runtimes, keep `low_memory=False` unless memory is constrained.
 
 ## Quick start
 
@@ -56,11 +72,11 @@ result = generator.generate_images(
 for i, image in enumerate(result.images):
     image.save(f"cat_{i}.png")
 
-print(result.seed, result.steps, result.base_model_id)
+print(result.seed, result.steps, result.device, result.base_model_id)
 ```
 
 `generate_images` returns a `StableDiffusionOutput` dataclass that holds the generated PIL images and the
-settings used to produce them (model, LoRA/VAE file names, prompts, size, steps, guidance scale, seed).
+settings used to produce them (model, LoRA/VAE file names, prompts, size, steps, guidance scale, seed, device, and optional face-adapter metadata).
 When `seed` is given, image `i` uses `seed + i`, so results are reproducible.
 
 ## Usage examples
@@ -119,13 +135,20 @@ Pass `face_adapter` when initializing `SDImageGenerator` and supply one or more 
   same person are automatically pooled (`combine="mean"` L2-normalized centroid, or `combine="stack"`
   for `faceid-portrait`).
 
+| Preset | Feature Extractor | Companion LoRA? | Extra Deps (`pip install -e ".[face]"`) | Memory Footprint | Multi-Photo Default | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`plus-face`** | CLIP ViT-H vision encoder | No | No (uses OpenCV/InsightFace only if installed for cropping) | Higher (loads 632M CLIP ViT-H) | Pools all cropped faces | Zero-setup, Apache-2.0, soft likeness + style transfer |
+| **`faceid`** | InsightFace (512-D ArcFace ID) | Yes | Yes | Lowest (no CLIP ViT-H) | `"mean"` (L2-normalized average) | Lightweight identity preservation with flexible prompts |
+| **`faceid-portrait`** | InsightFace (512-D ArcFace ID) | No | Yes | Lowest (no CLIP ViT-H) | `"stack"` (keeps all `N` photo tokens) | 3–5+ photos of the same person; strong identity without locking pose |
+| **`faceid-plusv2`** | InsightFace ID + CLIP ViT-H aligned face (`shortcut=True`) | Yes | Yes | Highest (loads both InsightFace + CLIP ViT-H) | `"mean"` | Maximum facial likeness + skin/hair/structure fidelity |
+
 ```python
 from tinysd import SDImageGenerator
 
 generator = SDImageGenerator(
     base_model_id="RunDiffusion/Juggernaut-XL-v9",
     scheduler_name="DPM++ 2M Karras",
-    device="auto",               # uses CUDA, Apple Silicon MPS, or CPU
+    device="auto",               # uses CUDA, Apple Silicon MPS, TPU (torch_tpu), or CPU
     face_adapter="plus-face",    # or "faceid" / "faceid-portrait" / "faceid-plusv2"
     face_scale=0.65,
     low_memory=True,             # recommended on Google Colab T4/L4 (offloads encoders, enables VAE tiling)
@@ -156,6 +179,7 @@ result = generator.generate_images(
 - If using `"plus-face"` **without** `.[face]` installed, pre-crop reference images to head-and-shoulders (~1:1) so clothing/backgrounds do not bleed into the prompt.
 - Tune `face_scale` around `0.55–0.75` (lower for freer expressions/poses, higher for stricter facial likeness).
 - **Google Colab (T4 / L4)**: Pass `low_memory=True` to load `fp16` weights with `low_cpu_mem_usage=True`, run InsightFace on CPU with immediate cache eviction, enable VAE slicing/tiling, and keep text/image encoders offloaded to CPU during UNet denoising.
+- **Google Colab (TPU)**: Install `torch_tpu` with the matching PyTorch CPU wheel (`pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu`), restart the Colab session if `torch` was already imported, and pass `device="tpu"` (or `device="auto"`). Models run natively in `bfloat16` (keep `low_memory=False` on TPU v5e/v6e unless host/HBM memory is tight).
 
 ### Lower-level API
 

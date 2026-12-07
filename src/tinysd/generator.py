@@ -5,6 +5,8 @@ from os import PathLike
 from pathlib import Path
 from typing import Dict, Literal, Optional, Sequence, Union
 
+import torch
+
 from .face import (
     FaceAdapterSpec,
     FaceCombineStrategy,
@@ -16,6 +18,17 @@ from .face import (
 from .generation import _infer_pipe_face_mode, generate_image
 from .pipeline import get_stable_diffusion_pipeline
 from .schemas import StableDiffusionOutput
+
+
+def _resolve_pipe_device_name(pipe) -> Optional[str]:
+    """Return the execution device string recorded on ``pipe``, if available."""
+    for attr in ("_tinysd_device", "_execution_device", "device"):
+        val = getattr(pipe, attr, None)
+        if isinstance(val, torch.device):
+            return str(val)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 class SDImageGenerator:
@@ -43,7 +56,7 @@ class SDImageGenerator:
             is_sdxl: Optional[bool] = None,
             text_inversion_token: Optional[Union[str, Sequence[str]]] = None,
             lora_scale: Optional[Union[float, Sequence[float]]] = None,
-            device: Optional[Literal["auto", "cuda", "mps", "cpu"]] = None,
+            device: Optional[Union[Literal["auto", "cuda", "mps", "tpu", "cpu"], torch.device]] = None,
             face_adapter: Optional[Union[str, PathLike, FaceAdapterSpec]] = None,
             face_scale: float = 0.6,
             face_lora_scale: float = 1.0,
@@ -68,7 +81,8 @@ class SDImageGenerator:
             is_sdxl: Optional explicit SDXL override (``True`` / ``False``).
             text_inversion_token: Optional custom trigger token(s) for embeddings.
             lora_scale: Optional LoRA weight scale (float or list of floats).
-            device: Optional device override (``"auto"``, ``"cuda"``, ``"mps"``, ``"cpu"``).
+            device: Optional device override (``"auto"``, ``"cuda"``, ``"mps"``,
+                ``"tpu"``, ``"cpu"``, or a :class:`torch.device`).
             face_adapter: Optional face IP-Adapter preset (``"plus-face"``, ``"faceid"``,
                 ``"faceid-portrait"``, ``"faceid-plusv2"``) or weight path.
             face_scale: Default IP-Adapter face conditioning strength.
@@ -172,6 +186,9 @@ class SDImageGenerator:
 
         Returns:
             A reusable :class:`tinysd.face.PreparedFaceConditioning` instance.
+
+        Raises:
+            ValueError: If no ``face_adapter`` was configured on this generator.
         """
         mode = _infer_pipe_face_mode(self._pipe)
         if mode is None:
@@ -233,7 +250,12 @@ class SDImageGenerator:
             low_memory: Optional low-memory override for this generation call.
 
         Returns:
-            A :class:`StableDiffusionOutput` with the images and generation settings.
+            A :class:`~tinysd.schemas.StableDiffusionOutput` with the images and
+            generation settings.
+
+        Raises:
+            ValueError: If ``face_images`` is passed without a configured
+                ``face_adapter``.
         """
         face_names = format_face_source_names(face_images)
         effective_low_mem = self._low_memory if low_memory is None else bool(low_memory)
@@ -304,4 +326,5 @@ class SDImageGenerator:
             face_adapter_name=(self._face_adapter_name if face_images is not None else None),
             face_image_names=face_names,
             face_scale=recorded_face_scale,
+            device=_resolve_pipe_device_name(self._pipe),
         )
