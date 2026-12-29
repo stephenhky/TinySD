@@ -27,6 +27,12 @@ class TestGenerateImage(unittest.TestCase):
         patcher = mock.patch.object(gen, "Compel")
         self.compel_cls = patcher.start()
         self.addCleanup(patcher.stop)
+        sd_patcher = mock.patch.object(gen, "CompelForSD", None)
+        sd_patcher.start()
+        self.addCleanup(sd_patcher.stop)
+        sdxl_patcher = mock.patch.object(gen, "CompelForSDXL", None)
+        sdxl_patcher.start()
+        self.addCleanup(sdxl_patcher.stop)
         self.compel = self.compel_cls.return_value
         self.compel.pad_conditioning_tensors_to_same_length.side_effect = lambda tensors: tensors
 
