@@ -5,7 +5,14 @@ from typing import Dict, List, Optional, Union
 
 import PIL.Image
 import torch
+import compel as _compel
 from compel import Compel, ReturnedEmbeddingsType
+
+try:
+    from compel.multi_model_wrappers import CompelForSD, CompelForSDXL
+except ImportError:
+    CompelForSD = getattr(_compel, "CompelForSD", None)
+    CompelForSDXL = getattr(_compel, "CompelForSDXL", None)
 from diffusers import StableDiffusionPipeline, StableDiffusionXLPipeline
 
 from .face import (
@@ -279,19 +286,37 @@ def generate_image(
                 exec_device,
                 enabled=hop_text,
             ):
-                compel = Compel(
-                    tokenizer=[stable_diffusion_pipeline.tokenizer, stable_diffusion_pipeline.tokenizer_2],
-                    text_encoder=[stable_diffusion_pipeline.text_encoder, stable_diffusion_pipeline.text_encoder_2],
-                    returned_embeddings_type=ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
-                    requires_pooled=[False, True],
-                    truncate_long_prompts=False,
-                )
-                with torch.inference_mode() if effective_low_memory else torch.no_grad():
-                    positive_prompt_embeds, positive_pooled = compel(positive_prompt)
-                    negative_prompt_embeds, negative_pooled = compel(negative_prompt)
-                    [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
-                        [positive_prompt_embeds, negative_prompt_embeds]
+                if CompelForSDXL is not None:
+                    compel = CompelForSDXL(stable_diffusion_pipeline)
+                    with torch.inference_mode() if effective_low_memory else torch.no_grad():
+                        conditioning = compel(positive_prompt, negative_prompt=negative_prompt)
+                        if hasattr(conditioning, "embeds"):
+                            positive_prompt_embeds = conditioning.embeds
+                            positive_pooled = conditioning.pooled_embeds
+                            negative_prompt_embeds = conditioning.negative_embeds
+                            negative_pooled = conditioning.negative_pooled_embeds
+                        else:
+                            (
+                                positive_prompt_embeds,
+                                positive_pooled,
+                                negative_prompt_embeds,
+                                negative_pooled,
+                            ) = conditioning
+                else:
+                    compel = Compel(
+                        tokenizer=[stable_diffusion_pipeline.tokenizer, stable_diffusion_pipeline.tokenizer_2],
+                        text_encoder=[stable_diffusion_pipeline.text_encoder, stable_diffusion_pipeline.text_encoder_2],
+                        returned_embeddings_type=ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
+                        requires_pooled=[False, True],
+                        truncate_long_prompts=False,
                     )
+                    with torch.inference_mode() if effective_low_memory else torch.no_grad():
+                        positive_prompt_embeds, positive_pooled = compel(positive_prompt)
+                        negative_prompt_embeds, negative_pooled = compel(negative_prompt)
+                        [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
+                            [positive_prompt_embeds, negative_prompt_embeds]
+                        )
+                with torch.inference_mode() if effective_low_memory else torch.no_grad():
                     if hop_text and exec_device.type != "cpu":
                         if isinstance(positive_prompt_embeds, torch.Tensor):
                             positive_prompt_embeds = positive_prompt_embeds.to(exec_device)
@@ -327,18 +352,29 @@ def generate_image(
                 exec_device,
                 enabled=hop_text,
             ):
-                compel = Compel(
-                    tokenizer=stable_diffusion_pipeline.tokenizer,
-                    text_encoder=stable_diffusion_pipeline.text_encoder,
-                    returned_embeddings_type=emb_type,
-                    truncate_long_prompts=False,
-                )
-                with torch.inference_mode() if effective_low_memory else torch.no_grad():
-                    positive_prompt_embeds = compel(positive_prompt)
-                    negative_prompt_embeds = compel(negative_prompt)
-                    [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
-                        [positive_prompt_embeds, negative_prompt_embeds]
+                if CompelForSD is not None and not (clip_skip and clip_skip >= 2):
+                    compel = CompelForSD(stable_diffusion_pipeline)
+                    with torch.inference_mode() if effective_low_memory else torch.no_grad():
+                        conditioning = compel(positive_prompt, negative_prompt=negative_prompt)
+                        if hasattr(conditioning, "embeds"):
+                            positive_prompt_embeds = conditioning.embeds
+                            negative_prompt_embeds = conditioning.negative_embeds
+                        else:
+                            positive_prompt_embeds, negative_prompt_embeds = conditioning
+                else:
+                    compel = Compel(
+                        tokenizer=stable_diffusion_pipeline.tokenizer,
+                        text_encoder=stable_diffusion_pipeline.text_encoder,
+                        returned_embeddings_type=emb_type,
+                        truncate_long_prompts=False,
                     )
+                    with torch.inference_mode() if effective_low_memory else torch.no_grad():
+                        positive_prompt_embeds = compel(positive_prompt)
+                        negative_prompt_embeds = compel(negative_prompt)
+                        [positive_prompt_embeds, negative_prompt_embeds] = compel.pad_conditioning_tensors_to_same_length(
+                            [positive_prompt_embeds, negative_prompt_embeds]
+                        )
+                with torch.inference_mode() if effective_low_memory else torch.no_grad():
                     if hop_text and exec_device.type != "cpu":
                         if isinstance(positive_prompt_embeds, torch.Tensor):
                             positive_prompt_embeds = positive_prompt_embeds.to(exec_device)
