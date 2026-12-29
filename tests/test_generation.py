@@ -219,6 +219,55 @@ class TestGenerateImage(unittest.TestCase):
         self.assertEqual(observed_inference_mode, [True, True])
         self.assertNotIn("callback_on_step_end", pipe.call_args.kwargs)
 
+    def test_sdxl_uses_compel_for_sdxl_when_available(self):
+        compel_sdxl_cls = mock.MagicMock()
+        compel_sdxl_cls.return_value.side_effect = (
+            lambda pos, negative_prompt=None: types.SimpleNamespace(
+                embeds=f"emb[{pos}]",
+                pooled_embeds=f"pool[{pos}]",
+                negative_embeds=f"emb[{negative_prompt}]",
+                negative_pooled_embeds=f"pool[{negative_prompt}]",
+            )
+        )
+        pipe = _xl_pipe()
+        with mock.patch.object(gen, "CompelForSDXL", compel_sdxl_cls):
+            images = gen.generate_image("a", "b", pipe)
+        self.assertEqual(images, ["img"])
+        compel_sdxl_cls.assert_called_once_with(pipe)
+        self.compel_cls.assert_not_called()
+        _, kw = pipe.call_args
+        self.assertEqual(kw["prompt_embeds"], "emb[a]")
+        self.assertEqual(kw["pooled_prompt_embeds"], "pool[a]")
+        self.assertEqual(kw["negative_prompt_embeds"], "emb[b]")
+        self.assertEqual(kw["negative_pooled_prompt_embeds"], "pool[b]")
+
+    def test_sd_uses_compel_for_sd_when_available_and_no_clip_skip(self):
+        compel_sd_cls = mock.MagicMock()
+        compel_sd_cls.return_value.side_effect = (
+            lambda pos, negative_prompt=None: types.SimpleNamespace(
+                embeds=f"emb[{pos}]",
+                negative_embeds=f"emb[{negative_prompt}]",
+            )
+        )
+        pipe = _sd_pipe()
+        with mock.patch.object(gen, "CompelForSD", compel_sd_cls):
+            images = gen.generate_image("a", "b", pipe)
+        self.assertEqual(images, ["img"])
+        compel_sd_cls.assert_called_once_with(pipe)
+        self.compel_cls.assert_not_called()
+        _, kw = pipe.call_args
+        self.assertEqual(kw["prompt_embeds"], "emb[a]")
+        self.assertEqual(kw["negative_prompt_embeds"], "emb[b]")
+
+    def test_sd_clip_skip_uses_compel_even_when_compel_for_sd_available(self):
+        compel_sd_cls = mock.MagicMock()
+        pipe = _sd_pipe()
+        with mock.patch.object(gen, "CompelForSD", compel_sd_cls):
+            gen.generate_image("a", "b", pipe, clip_skip=2)
+        compel_sd_cls.assert_not_called()
+        _, ckw = self.compel_cls.call_args
+        self.assertEqual(ckw["returned_embeddings_type"], ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NORMALIZED)
+
 
 if __name__ == "__main__":
     unittest.main()
